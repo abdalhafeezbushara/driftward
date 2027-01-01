@@ -127,8 +127,17 @@ for line in open(sys.argv[1]):
     line=line.strip()
     if not line: continue
     d=json.loads(line)
-    results.append({"name":d["name"],"detonated":bool(d.get("ran")),
-        "observed_hosts":d.get("observed_hosts",[]),"undisclosed_hosts":[],
+    ran=bool(d.get("ran")); hosts=d.get("observed_hosts",[])
+    # Say what the container established. A server that ran with no egress is
+    # observed evidence, not missing evidence; scanner.aggregate cannot tell the
+    # two apart from an empty host list alone (docs/scan-evidence.md).
+    if ran:
+        runtime={"state":"observed","source":"container","attempts":{"observed":hosts}}
+    else:
+        runtime={"state":"unavailable","source":"container",
+                 "reason":("container_failed" if d.get("error") else "not_started")}
+    results.append({"name":d["name"],"detonated":ran,"runtime":runtime,
+        "observed_hosts":hosts,"undisclosed_hosts":[],
         "suspicious_hosts":d.get("suspicious_hosts",[]),
         "risk":{"score":(50 if d.get("suspicious_hosts") else 0),
                 "level":("high" if d.get("suspicious_hosts") else "none"),

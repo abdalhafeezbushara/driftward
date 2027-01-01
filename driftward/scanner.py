@@ -1,7 +1,7 @@
 """`driftward scan` — the batch finding engine.
 
-Point it at a corpus of agent skills / MCP servers and it reports what they
-*actually do*, at scale. Two lenses per target, combined:
+Point it at a corpus of agent skills / MCP servers and it reports static
+signals and recorded runtime attempts. Two lenses per target, combined:
 
   * **Static** — read the skill's files (SKILL.md, code, manifest) for network
     calls, credential-path access, subprocess use, and prompt-injection patterns,
@@ -12,7 +12,7 @@ Point it at a corpus of agent skills / MCP servers and it reports what they
     unknown code belongs in the disposable container harness under detonate/.
 
 The payoff is the cross-check static analysis alone can't make and runtime alone
-can't explain: *"this skill contacted a host it never disclosed"*, aggregated
+can't explain: *"this skill attempted to reach an undeclared host"*, aggregated
 across a whole corpus into a shareable finding.
 
 Corpus format: a directory whose immediate subdirectories are skills. A skill may
@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import json
 import re
+import stat
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -110,8 +112,19 @@ class StaticFindings:
     subprocess_hits: int = 0
     injection: list[str] = field(default_factory=list)   # pattern labels
 
+    files: list[dict] = field(default_factory=list)
+    unreadable_directories: list[str] = field(default_factory=list)
+
     def to_dict(self):
+        counts = Counter(entry["state"] for entry in self.files)
         return {
+            "coverage": {
+                "basis": "asserted",
+                "source": "driftward.scanner",
+                "files": self.files,
+                "counts": {k: counts[k] for k in ("inspected", "excluded", "unavailable")},
+                "unreadable_directories": self.unreadable_directories,
+            },
             "files_scanned": self.files_scanned,
             "network": sorted(set(self.network)),
             "url_hosts": sorted(set(_host_of(u) for u in self.url_literals if _host_of(u))),
@@ -138,40 +151,80 @@ def _host_of(url: str) -> str | None:
     return host
 
 
+def _exclusion(path: Path, size: int) -> str | None:
+    # Keep the existing path predicate. Only the reported path is target-relative.
+    name = path.as_posix().lower()
+    marker = next((m for m in SKIP_MARKERS if m in name), None)
+    if marker:
+        return "skip_marker:" + marker
+    if path.suffix.lower() not in TEXT_EXTS:
+        return "unsupported_extension"
+    if size > MAX_FILE_BYTES:
+        return "too_large"
+    return None
+
+
+def _inspect(f: StaticFindings, text: str, code: bool) -> None:
+    for pat, label in INJECTION_PATTERNS:
+        if pat.search(text):
+            f.injection.append(label)
+    if not code:
+        return
+    for pat, label in NETWORK_PATTERNS:
+        for m in pat.finditer(text):
+            if label == "url-literal":
+                f.url_literals.append(m.group(0))
+            else:
+                f.network.append(label)
+    for pat in CREDENTIAL_PATTERNS:
+        f.credential_hits += len(pat.findall(text))
+    for pat in SUBPROCESS_PATTERNS:
+        f.subprocess_hits += len(pat.findall(text))
+
+
 def analyze_files(root: Path) -> StaticFindings:
-    """Static scan of every text file under `root`."""
+    """Account for discovered paths separately from findings and traversal gaps."""
     f = StaticFindings()
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in TEXT_EXTS:
-            continue
-        posix = path.as_posix().lower()
-        if any(m in posix for m in SKIP_MARKERS):
-            continue  # not the skill's authored instructions/logic
+
+    # rglob can silently swallow directory errors. Never infer a file count
+    # for a directory we couldn't enumerate.
+    def children(directory: Path) -> list[Path]:
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
+            return sorted(directory.iterdir(), reverse=True)
+        except OSError:
+            f.unreadable_directories.append(directory.relative_to(root).as_posix())
+            return []
+
+    pending = children(root)
+    while pending:
+        path = pending.pop()
+        relative = path.relative_to(root).as_posix()
+        try:
+            info = path.stat()
+            if stat.S_ISDIR(info.st_mode):
+                if path.is_symlink():
+                    f.files.append({"path": relative, "state": "excluded", "reason": "directory_link"})
+                else:
+                    pending.extend(children(path))
                 continue
+        except OSError:
+            f.files.append({"path": relative, "state": "unavailable", "reason": "stat_error"})
+            continue
+        reason = (_exclusion(path, info.st_size) if stat.S_ISREG(info.st_mode)
+                  else "non_regular")
+        if reason:
+            f.files.append({"path": relative, "state": "excluded", "reason": reason})
+            continue
+        try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            f.files.append({"path": relative, "state": "unavailable", "reason": "read_error"})
             continue
+        code = path.suffix.lower() in CODE_EXTS
+        _inspect(f, text, code)
         f.files_scanned += 1
-        # Injection patterns: everywhere (docs included — that's where they hide).
-        for pat, label in INJECTION_PATTERNS:
-            if pat.search(text):
-                f.injection.append(label)
-        # Behavioral signals: code files only (docs/manifests hold doc links,
-        # not runtime behavior).
-        if path.suffix.lower() not in CODE_EXTS:
-            continue
-        for pat, label in NETWORK_PATTERNS:
-            for m in pat.finditer(text):
-                if label == "url-literal":
-                    f.url_literals.append(m.group(0))
-                else:
-                    f.network.append(label)
-        for pat in CREDENTIAL_PATTERNS:
-            f.credential_hits += len(pat.findall(text))
-        for pat in SUBPROCESS_PATTERNS:
-            f.subprocess_hits += len(pat.findall(text))
+        f.files.append({"path": relative, "state": "inspected",
+                        "rules": "injection_and_behavior" if code else "injection_only"})
     return f
 
 
@@ -225,28 +278,31 @@ def scan_target(target: Target, index: int = 0, allow_egress: bool = False,
     """
     import os
 
+    from . import intelligence
+
     static = analyze_files(target.path).to_dict()
+    hosts = static["url_hosts"]
+    declared = set(target.declared_hosts)
+    suspicious = [h for h in hosts if intelligence.classify_host(h)[0] == "suspicious"]
+    undis = [h for h in hosts if h not in declared] if declared else []
+    static.update(undisclosed_hosts=undis, suspicious_hosts=suspicious)
     result = {
         "name": target.name,
         "declared_hosts": target.declared_hosts,
         "static": static,
+        "runtime": {"state": "unobserved",
+                    "reason": "static_only" if static_only else "no_command"},
         "detonated": False,
         "observed_hosts": [],
         "undisclosed_hosts": [],
         "suspicious_hosts": [],
         "risk": {"score": 0, "level": "none", "reasons": []},
     }
-    # Static risk (no execution): reading a credential store and injection-shaped
+    # Static risk (no execution): credential path references and injection-shaped
     # instructions are the strong signals. Merely referencing external hosts is
     # NOT risky by itself (it's an MCP server's job); "undisclosed" only means
     # something when the skill actually declared a host list to compare against.
     if static_only or not target.command:
-        from . import intelligence
-
-        declared = set(target.declared_hosts)
-        hosts = static["url_hosts"]
-        suspicious = [h for h in hosts if intelligence.classify_host(h)[0] == "suspicious"]
-        undis = [h for h in hosts if h not in declared] if declared else []
         result["network_hosts"] = hosts
         result["static_undisclosed_hosts"] = undis
         result["suspicious_hosts"] = suspicious
@@ -256,17 +312,14 @@ def scan_target(target: Target, index: int = 0, allow_egress: bool = False,
                         + 25 * bool(inj) + 15 * bool(undis))
             result["risk"] = {"score": score, "level": intelligence._level(score), "reasons": [
                 r for r in [
-                    f"reaches suspicious infra: {', '.join(suspicious[:2])}" if suspicious else None,
-                    "reads a credential store" if cred else None,
+                    f"references suspicious host(s): {', '.join(suspicious[:2])}" if suspicious else None,
+                    "references a credential path" if cred else None,
                     f"injection-shaped text: {', '.join(inj[:3])}" if inj else None,
                     f"{len(undis)} host(s) not in declared list" if undis else None,
                 ] if r]}
         return result
 
-    if not target.command:
-        return result
-
-    from . import intelligence, runner, sessions
+    from . import runner, sessions
     from .policy import (DEFAULT_SECRET_DENY, FilesystemRules, NetworkRules,
                          Policy, ProcessRules)
 
@@ -292,27 +345,42 @@ def scan_target(target: Target, index: int = 0, allow_egress: bool = False,
         runner.run(list(target.command), pol, enforce=True, session=sid, quiet=True,
                    timeout=SCAN_TIMEOUT_S)
     except Exception as exc:
+        result["runtime"] = {"state": "unavailable", "reason": "runner_error"}
         result["error"] = str(exc)[:200]
         return result
     finally:
         os.chdir(cwd)
 
-    s = sessions.summarize(sid)
+    result["session"] = sid
+    try:
+        s = sessions.summarize(sid)
+    except Exception:
+        result["runtime"] = {"state": "unavailable", "reason": "summary_error"}
+        result["error"] = "runtime summary unavailable"
+        return result
     if s.get("not_started"):
         result.update({
-            "session": sid,
+            "runtime": {"state": "unavailable", "reason": "enforcement_unavailable"},
             "error": "enforcement unavailable; target was not executed",
-            "risk": s["risk"],
+            "risk": s.get("risk", result["risk"]),
         })
         return result
 
-    observed = sorted({e["host"] for e in s["allowed"]}
-                      | {e["host"] for e in s["blocked"]}
-                      | {e["host"] for e in s.get("warned", [])})
-    declared = set(target.declared_hosts)
+    if (s.get("integrity_ok") is False or s.get("status") in ("tampered", "running")
+            or not all(k in s for k in ("allowed", "blocked", "risk"))):
+        result["runtime"] = {"state": "unavailable", "reason": "invalid_session"}
+        result["error"] = "runtime evidence unavailable or unverifiable"
+        if "risk" in s:
+            result["risk"] = s["risk"]
+        return result
+
+    attempts = {key: sorted({e["host"] for e in s.get(key, [])})
+                for key in ("allowed", "blocked", "warned")}
+    observed = sorted(set().union(*attempts.values()))
     result.update({
         "detonated": True,
-        "session": sid,
+        "runtime": {"state": "observed", "source": "session", "attempts": attempts,
+                    "status": s.get("status", "unknown")},
         "observed_hosts": observed,
         "undisclosed_hosts": [h for h in observed if h not in declared],
         "suspicious_hosts": [h for h in observed
@@ -334,62 +402,106 @@ def scan_corpus(targets: list[Target], allow_egress: bool = False,
     return results
 
 
+def _coverage(results: list[dict]) -> dict:
+    counts = Counter(inspected=0, excluded=0, unavailable=0, unreadable_directories=0,
+                     unknown_targets=0, targets_without_inspection=0, code_inspected=0)
+    reasons = Counter()
+    runtime = Counter(observed=0, unobserved=0, unavailable=0, unknown=0)
+    for r in results:
+        coverage = r["static"].get("coverage") or {}
+        files = coverage.get("files")
+        if files is None:
+            counts["unknown_targets"] += 1
+        else:
+            states = Counter(entry["state"] for entry in files)
+            counts.update(states)
+            if states["inspected"] != r["static"].get("files_scanned", states["inspected"]):
+                counts["unknown_targets"] += 1
+            elif not states["inspected"]:
+                counts["targets_without_inspection"] += 1
+            counts["code_inspected"] += sum(e.get("rules") == "injection_and_behavior" for e in files)
+            counts["unreadable_directories"] += len(coverage.get("unreadable_directories", []))
+            reasons.update(e["reason"] for e in files if "reason" in e)
+        # Older results can establish an attempt, but empty lists alone do
+        # not distinguish a quiet run from missing evidence.
+        state = r.get("runtime", {}).get("state")
+        if not state:
+            state = "observed" if r["detonated"] and r["observed_hosts"] else "unknown"
+        runtime[state] += 1
+    return {"static": dict(counts), "reasons": dict(reasons), "runtime": dict(runtime)}
+
+
+def _host_summary(rows: list[tuple], covered: bool = True) -> dict:
+    """Count each host once per target. Percentages use the entire corpus."""
+    summary = {}
+    for i, key in enumerate(("hosts", "undisclosed", "suspicious")):
+        counter = Counter()
+        targets = 0
+        for row in rows:
+            counter.update(dict.fromkeys(row[i], 1))  # preserve first-seen order for ties
+            targets += bool(row[i])
+        summary["top_" + key] = counter.most_common(15)
+        summary["with_" + key] = targets
+        summary["pct_" + key] = round(100 * targets / len(rows), 1) if rows and covered else None
+    return summary
+
+
 def aggregate(results: list[dict]) -> dict:
-    """Roll per-target results into the corpus-level finding."""
-    from collections import Counter
-
+    """Keep legacy combined rankings, but never count a reference as an attempt."""
     n = len(results)
-    detonated = [r for r in results if r["detonated"]]
-    host_counter: Counter = Counter()
-    undisclosed_counter: Counter = Counter()
-    suspicious_counter: Counter = Counter()
-
-    with_network = with_undisclosed = with_suspicious = 0
-    with_cred_refs = with_injection = with_subprocess = 0
+    detonated = sum(r["detonated"] for r in results)
+    references, attempts, combined = [], [], []
     for r in results:
         st = r["static"]
-        # Undisclosed hosts come from the dynamic run, or (static-only) from URL
-        # literals in the code that the skill's docs never declared.
-        undisclosed = r["undisclosed_hosts"] or r.get("static_undisclosed_hosts", [])
-        net_hosts = r["observed_hosts"] or r.get("network_hosts", [])
-        if net_hosts or st["network"]:
-            with_network += 1
-        if st["credential_hits"]:
-            with_cred_refs += 1
-        if st["injection"]:
-            with_injection += 1
-        if st["subprocess_hits"]:
-            with_subprocess += 1
-        if undisclosed:
-            with_undisclosed += 1
-        if r["suspicious_hosts"]:
-            with_suspicious += 1
-        for h in net_hosts:
-            host_counter[h] += 1
-        for h in undisclosed:
-            undisclosed_counter[h] += 1
-        for h in r["suspicious_hosts"]:
-            suspicious_counter[h] += 1
+        references.append((
+            st.get("url_hosts", r.get("network_hosts", [])),
+            st.get("undisclosed_hosts", r.get("static_undisclosed_hosts", [])),
+            st.get("suspicious_hosts", r["suspicious_hosts"] if not r["detonated"] else []),
+        ))
+        observed = r["observed_hosts"]
+        attempts.append((observed, r["undisclosed_hosts"], r["suspicious_hosts"])
+                        if r["detonated"] else ([], [], []))
+        combined.append((observed or r.get("network_hosts", []),
+                         r["undisclosed_hosts"] or r.get("static_undisclosed_hosts", []),
+                         r["suspicious_hosts"]))
 
     def pct(x):
         return round(100 * x / n, 1) if n else 0.0
 
+    coverage = _coverage(results)
+    code_evidence = coverage["static"]["code_inspected"] or any(row[0] for row in references)
+    runtime = _host_summary(attempts, bool(coverage["runtime"]["observed"]))
+    legacy = _host_summary(combined)
+
+    def host_basis(r):
+        if not (r["undisclosed_hosts"] or r.get("static_undisclosed_hosts") or r["suspicious_hosts"]):
+            return None
+        return "runtime attempt" if r["detonated"] else "static reference"
+
     worst = sorted(results, key=lambda r: r["risk"]["score"], reverse=True)[:10]
     return {
         "total": n,
-        "detonated": len(detonated),
-        "static_only": n - len(detonated),
-        "pct_with_network": pct(with_network),
-        "pct_contacting_undisclosed": pct(with_undisclosed),
-        "pct_contacting_suspicious": pct(with_suspicious),
-        "pct_credential_refs": pct(with_cred_refs),
-        "pct_injection_patterns": pct(with_injection),
-        "pct_subprocess": pct(with_subprocess),
-        "top_hosts": host_counter.most_common(15),
-        "top_undisclosed": undisclosed_counter.most_common(15),
-        "top_suspicious": suspicious_counter.most_common(15),
+        "detonated": detonated,
+        "static_only": n - detonated,
+        "coverage": coverage,
+        "static_references": _host_summary(references, bool(code_evidence)),
+        "runtime_attempts": runtime,
+        "host_metrics": ("Percentages use all targets. A null rate means no source coverage. "
+                         "Legacy pct_contacting_* counts attempts including blocked events and "
+                         "defaults to 0.0 without coverage. Legacy top_* mixes both sources."),
+        "pct_with_network": pct(sum(bool(row[0] or r["static"]["network"])
+                                    for r, row in zip(results, combined))),
+        "pct_contacting_undisclosed": runtime["pct_undisclosed"] or 0.0,
+        "pct_contacting_suspicious": runtime["pct_suspicious"] or 0.0,
+        "pct_credential_refs": pct(sum(bool(r["static"]["credential_hits"]) for r in results)),
+        "pct_injection_patterns": pct(sum(bool(r["static"]["injection"]) for r in results)),
+        "pct_subprocess": pct(sum(bool(r["static"]["subprocess_hits"]) for r in results)),
+        "top_hosts": legacy["top_hosts"],
+        "top_undisclosed": legacy["top_undisclosed"],
+        "top_suspicious": legacy["top_suspicious"],
         "worst_offenders": [
             {"name": r["name"], "risk": r["risk"]["score"], "level": r["risk"]["level"],
+             "host_basis": host_basis(r),
              "undisclosed": r["undisclosed_hosts"] or r.get("static_undisclosed_hosts", []),
              "suspicious": r["suspicious_hosts"],
              "injection": r["static"]["injection"]}
