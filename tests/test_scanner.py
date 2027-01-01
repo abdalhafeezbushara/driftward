@@ -317,5 +317,40 @@ class Aggregation(unittest.TestCase):
         self.assertIn("AI Agent Skill Behavior Scan", html)
 
 
+
+class DetonateHarnessShape(unittest.TestCase):
+    """detonate/driftward-detonate.sh builds results without a static scan. Its
+    `runtime` record is what lets aggregate() tell a quiet run from no run."""
+
+    def _harness_result(self, name, ran, hosts=()):
+        hosts = list(hosts)
+        runtime = ({"state": "observed", "source": "container", "attempts": {"observed": hosts}}
+                   if ran else {"state": "unavailable", "source": "container",
+                                "reason": "container_failed"})
+        return {"name": name, "detonated": ran, "runtime": runtime,
+                "observed_hosts": hosts, "undisclosed_hosts": [], "suspicious_hosts": [],
+                "risk": {"score": 0, "level": "none", "reasons": []},
+                "static": {"network": [], "url_hosts": [], "credential_hits": 0,
+                           "subprocess_hits": 0, "injection": []}}
+
+    def test_quiet_container_runs_count_as_observed_coverage(self):
+        agg = scanner.aggregate([self._harness_result("quiet", True),
+                                 self._harness_result("failed", False)])
+        self.assertEqual(agg["coverage"]["runtime"], {"observed": 1, "unobserved": 0,
+                                                      "unavailable": 1, "unknown": 0})
+        self.assertEqual(agg["runtime_attempts"]["pct_hosts"], 0.0)
+        self.assertEqual(agg["coverage"]["static"]["unknown_targets"], 2)
+        page = scan_report.render_html(agg)
+        self.assertIn("1 observed", page)
+        self.assertNotIn("No coverage recorded for this source", page.split("Recorded runtime attempts")[1])
+
+    def test_legacy_harness_result_without_runtime_stays_unknown(self):
+        result = self._harness_result("old", True)
+        del result["runtime"]
+        agg = scanner.aggregate([result])
+        self.assertEqual(agg["coverage"]["runtime"]["unknown"], 1)
+        self.assertIsNone(agg["runtime_attempts"]["pct_hosts"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
