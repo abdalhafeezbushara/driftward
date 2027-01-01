@@ -679,17 +679,24 @@ def cmd_scan(args, _child):
     agg = scanner.aggregate(results)
 
     print("\n" + "=" * 62)
-    print(f"DRIFTWARD SCAN — {agg['total']} skills ({agg['detonated']} detonated, "
-          f"{agg['static_only']} static-only)")
+    runs = agg["coverage"]["runtime"]
+    print(f"DRIFTWARD SCAN — {agg['total']} skills (runtime evidence for {runs['observed']}, "
+          f"{runs['unobserved']} unobserved, {runs['unavailable']} unavailable)")
     print("=" * 62)
-    print(f"  {agg['pct_contacting_undisclosed']:>5}%  contacted an UNDISCLOSED host")
-    print(f"  {agg['pct_contacting_suspicious']:>5}%  reached SUSPICIOUS infrastructure")
+    paths = agg["coverage"]["static"]
+    print(f"  Static paths — {paths['inspected']} inspected, {paths['excluded']} excluded, "
+          f"{paths['unavailable']} unavailable, {paths['unreadable_directories']} unreadable directories")
+    for label, data in (("Static URL references", agg["static_references"]),
+                        ("Runtime attempts (including blocked)", agg["runtime_attempts"])):
+        if data["pct_hosts"] is None:
+            print(f"  {label} — no coverage recorded")
+            continue
+        print(f"  {label} — targets with undeclared hosts: {data['with_undisclosed']}, "
+              f"suspicious hosts: {data['with_suspicious']}")
+        for h, n in data["top_suspicious"][:8]:
+            print(f"    !! {h}  ({n})")
     print(f"  {agg['pct_credential_refs']:>5}%  reference credential paths (static)")
     print(f"  {agg['pct_injection_patterns']:>5}%  contain injection patterns (static)")
-    if agg["top_suspicious"]:
-        print("\n  Suspicious hosts contacted:")
-        for h, n in agg["top_suspicious"][:8]:
-            print(f"    !! {h}  ({n})")
     if agg["worst_offenders"]:
         print("\n  Highest-risk skills:")
         for o in agg["worst_offenders"][:8]:
