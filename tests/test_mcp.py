@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _support  # noqa: E402,F401  (private suite home; shared liveness bound)
 
 from driftward import behavior, mcp, mcp_broker
 from driftward.policy import DEFAULT_SECRET_DENY
@@ -156,7 +158,7 @@ class McpBrokerBridge(unittest.TestCase):
             f"{(definition or self.server.definition_sha256)!r}))"
         )
         return subprocess.run([sys.executable, "-c", code], input=b"hello broker\n",
-                              capture_output=True, env=env, timeout=10)
+                              capture_output=True, env=env, timeout=_support.LIVENESS_S)
 
     def test_authenticated_shim_bridges_stdio_to_registered_definition(self):
         result = self._shim(self.broker.token)
@@ -164,6 +166,40 @@ class McpBrokerBridge(unittest.TestCase):
         self.assertEqual(result.stdout, b"hello broker\n")
         grants = list((Path(os.environ["DRIFTWARD_HOME"]) / "mcp-grants").glob("*.json"))
         self.assertEqual(grants, [])
+
+    def test_shim_relays_a_short_frame_while_stdin_stays_open(self):
+        # A real agent keeps its pipe open for the whole session and sends one
+        # short JSON-RPC frame at a time. The shim must forward each frame as
+        # soon as it arrives; a read that waits for 64 KiB or EOF would hold
+        # the agent's `initialize` inside the shim and the session never starts.
+        import threading
+        env = dict(os.environ)
+        env[mcp_broker.BROKER_ENV] = self.broker.address
+        env[mcp_broker.TOKEN_ENV] = self.broker.token
+        code = (
+            "from driftward.mcp_broker import run_shim; "
+            f"raise SystemExit(run_shim('echo', {str(self.source)!r}, "
+            f"{self.server.definition_sha256!r}))"
+        )
+        frame = b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
+        proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        echoed: list[bytes] = []
+        reader = threading.Thread(target=lambda: echoed.append(proc.stdout.readline()), daemon=True)
+        try:
+            proc.stdin.write(frame)
+            proc.stdin.flush()
+            reader.start()
+            reader.join(timeout=_support.LIVENESS_S)
+            self.assertTrue(echoed, "the shim held a short frame until EOF instead of relaying it")
+            self.assertEqual(echoed[0], frame)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=_support.LIVENESS_S)
+            stderr = proc.stderr.read()
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(proc.returncode, 0, stderr.decode())
 
     def test_broker_rejects_bad_token_and_unregistered_definition(self):
         bad_token = self._shim("wrong-token")
@@ -236,17 +272,29 @@ class McpParentRunIntegration(unittest.TestCase):
         wrapped, _ = mcp.transform_config(doc, wrap=True, config=cfg)
         cfg.write_text(json.dumps(wrapped), encoding="utf-8")
         spec = wrapped["mcpServers"]["demo"]
+        # The timeout is a liveness bound, not an assertion. The chain behind
+        # this one call cold-starts three interpreters (the shim, `_serve`, the
+        # server) that import Driftward from the checkout; on a synced or
+        # scanned volume a single file open can stall for seconds, and the old
+        # 15 s budget then expired before the shim had even reached the
+        # broker. An expiry used to surface as an uncaught TimeoutExpired,
+        # i.e. exit status 1, indistinguishable from a real failure; it now
+        # has its own status so the two are never confused again.
         agent_code = (
-            "import subprocess,sys; "
-            f"r=subprocess.run({[spec['command'], *spec['args']]!r}, input=b'ping\\n', "
-            "capture_output=True, timeout=15); "
+            "import subprocess,sys\n"
+            "try:\n"
+            f"    r=subprocess.run({[spec['command'], *spec['args']]!r}, input=b'ping\\n', "
+            f"capture_output=True, timeout={_support.LIVENESS_S})\n"
+            "except subprocess.TimeoutExpired:\n"
+            "    raise SystemExit(7)\n"
             "raise SystemExit(0 if r.returncode == 0 and "
             "r.stdout == b'configured-secret:ping\\n' else 9)"
         )
         code = runner.run([sys.executable, "-c", agent_code], default_policy(os.getcwd()),
                           enforce=True, session="mcp-parent-e2e", quiet=True,
                           mcp_configs=[str(cfg)])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, "7: the shim -> broker -> _serve chain did not finish within "
+                                  "the liveness bound; 9: it finished with the wrong output")
         self.assertTrue(sessions.summarize("mcp-parent-e2e")["integrity_ok"])
         mcp_summaries = [sessions.summarize(sid) for sid in sessions.list_session_ids()
                          if sid != "mcp-parent-e2e"]
@@ -260,10 +308,12 @@ class McpParentRunIntegration(unittest.TestCase):
 class McpBehavioralSubject(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="driftward-mcp-home-"))
-        os.environ["DRIFTWARD_HOME"] = str(self.home)
+        self._previous_home = _support.use_home(self.home)
 
     def tearDown(self):
-        os.environ.pop("DRIFTWARD_HOME", None)
+        # Restored, never just removed: removing it sends every later test to
+        # the real ~/.driftward, whatever home the invoker exported.
+        _support.restore_home(self._previous_home)
         shutil.rmtree(self.home, ignore_errors=True)
 
     def _summary(self, subject, host):
@@ -362,7 +412,7 @@ class McpRemoteBridge(unittest.TestCase):
             proc = _sp.run(
                 [sys.executable, "-c",
                  f"import sys;from driftward.mcp_remote import bridge;sys.exit(bridge('http://127.0.0.1:{port}/mcp'))"],
-                input=requests.encode(), capture_output=True, timeout=30,
+                input=requests.encode(), capture_output=True, timeout=_support.LIVENESS_S,
                 env={"PYTHONPATH": str(Path(__file__).resolve().parent.parent)})
             by_id = {}
             for line in proc.stdout.decode().splitlines():
@@ -423,7 +473,7 @@ class McpRemoteBridge(unittest.TestCase):
             proc = _sp.run(
                 [sys.executable, "-c",
                  f"import sys;from driftward.mcp_remote import bridge;sys.exit(bridge('http://127.0.0.1:{port}/mcp'))"],
-                input=requests.encode(), capture_output=True, timeout=30,
+                input=requests.encode(), capture_output=True, timeout=_support.LIVENESS_S,
                 env={"PYTHONPATH": str(Path(__file__).resolve().parent.parent)})
             by_id = {_json.loads(l)["id"]: _json.loads(l)
                      for l in proc.stdout.decode().splitlines() if l.strip()}
@@ -476,7 +526,7 @@ class McpRemoteBridge(unittest.TestCase):
                  f"import sys;from driftward.mcp_remote import bridge;"
                  f"sys.exit(bridge('http://127.0.0.1:{port}/sse', transport='sse'))"],
                 input=(_json.dumps({"jsonrpc": "2.0", "id": 7, "method": "initialize"}) + "\n").encode(),
-                capture_output=True, timeout=30,
+                capture_output=True, timeout=_support.LIVENESS_S,
                 env={"PYTHONPATH": str(Path(__file__).resolve().parent.parent)})
             lines = [l for l in proc.stdout.decode().splitlines() if l.strip()]
             self.assertTrue(lines, proc.stderr.decode())

@@ -1,0 +1,168 @@
+# Publish Driftward to PyPI (on a v* tag) or to TestPyPI (manual dispatch).
+#
+# Trusted publishing: no API token is stored anywhere. PyPI verifies a
+# short-lived OIDC token that GitHub mints for this exact repository,
+# workflow file and environment, so a leaked secret cannot publish a package
+# and neither can a workflow with a different name.
+#
+# ---------------------------------------------------------------------------
+# ONE-TIME SETUP (do this BEFORE pushing the first v* tag; the first publish
+# fails otherwise because PyPI does not yet know this workflow)
+#
+# 1. The GitHub repository must be  github.com/abdalhafeezbushara/driftward
+#    (the owner/repo pair below is matched exactly by PyPI; the local checkout
+#    directory name does not matter).
+#
+# 2. On PyPI (https://pypi.org/manage/account/publishing/), while signed in,
+#    under "Add a new pending publisher" -> GitHub, enter exactly:
+#        PyPI Project Name : driftward
+#        Owner             : abdalhafeezbushara
+#        Repository name   : driftward
+#        Workflow name     : publish.yml
+#        Environment name  : pypi
+#    "Pending" means the project does not exist yet; the first successful
+#    upload from this workflow creates it and the pending publisher becomes
+#    the project's trusted publisher. After the first release, the same form
+#    lives under the project's own Settings -> Publishing.
+#
+# 3. On GitHub: repository Settings -> Environments -> New environment "pypi".
+#    Recommended: tick "Required reviewers" (yourself) so a tag push still
+#    needs one click before anything is uploaded, and under "Deployment
+#    branches and tags" allow only tags matching  v*.
+#
+# 4. Optional, for rehearsals: repeat step 2 on https://test.pypi.org/ with
+#    Environment name "testpypi", create a GitHub environment "testpypi", and
+#    run this workflow from the Actions tab (workflow_dispatch). Everything is
+#    identical except the index URL.
+#
+# 5. Release: bump `version` in pyproject.toml and `__version__` in
+#    driftward/__init__.py (they must agree), commit, then
+#        git tag v0.3.0a1 && git push origin v0.3.0a1
+#    The tag must equal "v" + the pyproject version; the build job refuses
+#    otherwise, so a mis-tagged commit never reaches PyPI.
+# ---------------------------------------------------------------------------
+
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type 'testpypi' to upload the current ref to TestPyPI"
+        required: true
+        default: ""
+
+# Nothing in this workflow needs write access to the repository. The one
+# publish job that needs an OIDC token requests it for itself.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, check and test the distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The checkout token is not needed after the clone, and a build step
+          # must not be able to push.
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tag must match the package version
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'EOF'
+          import os, re, sys, tomllib
+          tag = os.environ["TAG"]
+          declared = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          init = re.search(r'^__version__\s*=\s*"([^"]+)"',
+                           open("driftward/__init__.py", encoding="utf-8").read(), re.M).group(1)
+          print(f"tag={tag} pyproject={declared} __init__={init}")
+          if tag != f"v{declared}" or declared != init:
+              sys.exit("refusing to publish: tag, pyproject.toml and __init__.__version__ disagree")
+          EOF
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Install bubblewrap (Linux enforcement backend, for the test suite)
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+
+      - name: Run the test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: twine check
+        run: python -m twine check --strict dist/*
+
+      - name: Wheel contents check (all modules + dashboard assets, no tests/ or research/)
+        run: python scripts/check_wheel.py
+
+      - name: Smoke-install the wheel in a clean interpreter
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install --quiet dist/*.whl
+          /tmp/smoke/bin/driftward --version
+          /tmp/smoke/bin/python -c "import driftward.mcp_stdio, driftward.mcp_broker; print('hook surface importable')"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/driftward/
+    permissions:
+      id-token: write   # mint the OIDC token PyPI trusts; nothing else
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Upload with trusted publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          print-hash: true
+
+  publish-testpypi:
+    name: Publish to TestPyPI (manual rehearsal)
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/driftward/
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Upload to TestPyPI with trusted publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          print-hash: true
+          # TestPyPI keeps old files forever and a rehearsal is often rerun
+          # for the same version; do not fail the run on a duplicate upload.
+          skip-existing: true

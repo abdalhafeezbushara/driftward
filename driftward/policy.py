@@ -70,9 +70,43 @@ class Policy:
     # safe base set. Everything not on the base set or here is scrubbed, so shell
     # secrets (AWS_*, GITHUB_TOKEN, DB creds) never reach the agent by default.
     env_allow: list[str] = field(default_factory=list)
+    # Opaque, tool-owned configuration keyed by tool name (e.g. "signetward").
+    # Driftward never interprets it, but it is part of to_dict and therefore of
+    # policy_sha256: a change to what a layer built on Driftward enforces must
+    # show up as a policy change in the session log, not hide beside it.
+    extensions: dict = field(default_factory=dict)
+    # Write-protect the Python environment the trusted parent runs from (the
+    # interpreter, its site-packages, every module-path entry, the user site)
+    # in every enforced session, whatever the write rules say; see
+    # driftward/codepath.py. On by default because an agent that can write
+    # that code runs outside the sandbox on the next launch and reads the
+    # signing key. The one known cost: the agent cannot `pip install` into
+    # the environment that holds Driftward (give Driftward its own venv or
+    # pipx). `false` is the opt-out for an unhooked session; a session with a
+    # hook keeps the protection and says so. Like `extensions`, omitted from
+    # to_dict() when it has its default, so every existing policy_sha256 is
+    # unchanged; the opt-out is digested, since it changes what is enforced.
+    # `loads` accepts exactly true/false (a bool, or that word in any case)
+    # and refuses anything else with a PolicyError: a value that loaded as
+    # the opt-out by accident would start the session unprotected.
+    protect_trusted_code: bool = True
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        """The policy as plain data; this is what policy_sha256 digests.
+
+        An empty `extensions` and a `protect_trusted_code` that is on are
+        omitted rather than written: the digest of a policy that has neither
+        must stay what it was before the fields existed, or every signed
+        baseline would report an identity change on upgrade without a single
+        policy edit. Only the exact value True is the default; anything else
+        is written out and digested.
+        """
+        data = asdict(self)
+        if not data["extensions"]:
+            del data["extensions"]
+        if data["protect_trusted_code"] is True:
+            del data["protect_trusted_code"]
+        return data
 
 
 # The credentials and key material a coding agent should never need to read.
@@ -316,7 +350,33 @@ def loads(text: str) -> Policy:
         raise PolicyError(
             f"invalid on_violation: {on_violation!r} (use 'block+receipt', 'warn', or 'ask')")
 
+    # Preserved verbatim: no coercion, no key filtering. Only the shape is
+    # checked, because a scalar here is a mistake that would otherwise be
+    # digested silently as somebody's configuration.
+    extensions = data.get("extensions")
+    if extensions is None:
+        extensions = {}
+    if not isinstance(extensions, dict):
+        raise PolicyError("extensions must be a mapping")
+
     deny_all = net.get("deny_all_other", True)
+
+    def flag(name: str, default: bool) -> bool:
+        # Exactly true or false: a bool (JSON, or the YAML words), or that
+        # word as a string in any case. Everything else is refused, not
+        # coerced. For a field whose false value weakens the session, `1`,
+        # `yes`, `on`, `off` or a typo loaded as False would be fail-open:
+        # the session would start without the protection, and the one
+        # stderr line would be all there is to show for it. (`strict_fs`
+        # and `strict_read` keep their older coercion for now; there a typo
+        # weakens the session the same way and is a separate change.)
+        value = data.get(name, default)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+            return value.strip().lower() == "true"
+        raise PolicyError(f"{name} must be true or false, got {value!r}")
+
     return Policy(
         name=str(data.get("name", "unnamed")),
         description=str(data.get("description", "")),
@@ -340,6 +400,8 @@ def loads(text: str) -> Policy:
         strict_read=bool(data.get("strict_read", False)) if isinstance(data.get("strict_read", False), bool)
         else str(data.get("strict_read")).lower() == "true",
         env_allow=_as_list(data.get("env_allow")),
+        extensions=extensions,
+        protect_trusted_code=flag("protect_trusted_code", True),
     )
 
 
@@ -353,8 +415,66 @@ def _yaml_list(items: list[str], indent: str) -> str:
     return "\n" + "\n".join(f"{indent}- {v}" for v in items)
 
 
+_BARE_SCALAR = re.compile(r"^[A-Za-z0-9_./*~@+=-]+$")
+
+
+def _yaml_scalar(value) -> str:
+    """One scalar that `_coerce` reads back as the same value.
+
+    Everything written here round-trips exactly, or is refused: the
+    extensions block is digested into policy_sha256, so a value that came back
+    retyped would change a policy's identity on a plain rewrite. The subset
+    reads only strings, booleans and null (numbers come back as strings and
+    there are no escapes), so numbers and strings holding a quote or a
+    newline raise PolicyError and point at the JSON format, which carries
+    every JSON value verbatim.
+    """
+    if value is True or value is False:
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if not isinstance(value, str):
+        raise PolicyError(f"extensions value {value!r} cannot be written as YAML "
+                          "(the subset has no numbers); use a JSON policy")
+    if '"' in value or "'" in value or "\n" in value or "\r" in value:
+        raise PolicyError("extensions strings with quotes or newlines need a JSON policy")
+    if _BARE_SCALAR.match(value) and value.lower() not in ("true", "false", "null", "none", "~"):
+        return value
+    return f'"{value}"'
+
+
+def _yaml_block(value: dict, indent: str) -> list[str]:
+    """Nested mappings and scalar lists, the shapes the loader can nest.
+
+    Only shapes that read back identical are written. An empty mapping has no
+    spelling in the subset (`{}` would read back as the string "{}"), and a
+    list may hold scalars only, so both are refused with PolicyError; JSON
+    policies round-trip exactly and remain the route for anything richer.
+    """
+    lines = []
+    for key, item in value.items():
+        if (not isinstance(key, str) or not key.strip() or key != key.strip()
+                or any(ch in key for ch in ':#"\'\n\r') or key.startswith("-")):
+            raise PolicyError(f"extensions key {key!r} cannot be written as YAML; use a JSON policy")
+        if isinstance(item, dict):
+            if not item:
+                raise PolicyError(f"extensions key {key!r} holds an empty mapping, which the "
+                                  "YAML subset cannot express; use a JSON policy")
+            lines.append(f"{indent}{key}:")
+            lines.extend(_yaml_block(item, indent + "  "))
+        elif isinstance(item, list):
+            lines.append(f"{indent}{key}:" + _yaml_list([_yaml_scalar(v) for v in item], indent + "  "))
+        else:
+            lines.append(f"{indent}{key}: {_yaml_scalar(item)}")
+    return lines
+
+
 def to_yaml(policy: Policy) -> str:
-    """Serialize a Policy back to the YAML subset the loader accepts."""
+    """Serialize a Policy back to the YAML subset the loader accepts.
+
+    `extensions` is written too: dropping it would silently change the policy
+    digest of whatever tool owns that block.
+    """
     p = policy
     lines = [
         f"name: {p.name}",
@@ -383,4 +503,11 @@ def to_yaml(policy: Policy) -> str:
         lines.append("strict_read: true")
     if p.env_allow:
         lines.append("env_allow:" + _yaml_list(p.env_allow, "  "))
+    if p.protect_trusted_code is not True:
+        # Written only when it is the opt-out, as to_dict() digests it.
+        lines.append("protect_trusted_code: false")
+    if p.extensions:
+        lines.append("")
+        lines.append("extensions:")
+        lines.extend(_yaml_block(p.extensions, "  "))
     return "\n".join(lines) + "\n"

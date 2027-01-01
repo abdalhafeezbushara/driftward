@@ -142,7 +142,8 @@ risk.**
   *Mitigation:* Seatbelt emits `(deny file-read* file-write* …)` for every
   secret path, **canonicalized with `realpath`** first so the `/tmp→/private/tmp`,
   `/etc→/private/etc`, `/var→/private/var` symlink aliases can't be used to slip
-  past a rule. Deny always wins over allow.
+  past a rule, and pins every name on the way to it (A6). Deny always wins
+  over allow.
   *Residual:* outside the deny-list, reads are **allow-by-default** (agent
   compatibility) unless the user opts into `--strict-read`, which denies the
   whole home and re-allows only the read-list. Documented in LIMITATIONS §0.
@@ -179,6 +180,41 @@ risk.**
   to survive PID reuse.
   *Residual:* none within the sandbox model; a kernel-level escape is out of
   scope (§3).
+
+- **A6. Reach a denied path by another name: rename an ancestor, link, or
+  alias it.** The adversary cannot read `~/.config/gcloud/…`, so it renames
+  `~/.config` to `~/.c` and reads `~/.c/gcloud/…`; or it hard-links the file,
+  symlinks it, or spells the path through `/tmp`, `/var`, `/etc`. Seatbelt
+  matches the path **as it is at the time of the access**, so a rule names
+  nothing after the names on the way to it change.
+  *Mitigation:* every rule is written against the canonical real path (A1),
+  so aliases match the same rule; hard links and symbolic links into a denied
+  tree were measured denied; and since 0.3.0a1 every profile pins every
+  ancestor directory and every symbolic link on the way to every denied path
+  with `(deny file-write* (literal P))`, after every file rule, in every
+  enforced session (`codepath.rule_pins`; LIMITATIONS §14). The node cannot be
+  renamed, removed, exchanged or re-pointed; entries inside it are still
+  created and edited freely. Measured with a canary on macOS 26 and 27
+  (`tests/test_rename_pinning.py`, `driftward doctor`): the parent and
+  grandparent renames are denied and the same profile without the block
+  reads the secret under the new name. On bubblewrap a deny is a mount that
+  moves with the directory entry, so the rename does not expose the files;
+  the names on the way to a denied path or a trusted tree inside a writable
+  tree are made mount points (`linux.mount_pins`) so the old name cannot be
+  reused for a substitute (reasoning, not measured; §6).
+  *Residual:* **0.2.0-alpha.2 did not pin**: a nested deny (`~/.config/gcloud`,
+  `~/.docker/config.json`, a user deny under a writable parent, a
+  `$DRIFTWARD_HOME` under the project) was readable after its parent was
+  renamed, in the default write posture, under `strict_fs` whenever the
+  write list covered the parent, and under `--strict-read`, where writes
+  stay allow-by-default and the project is read-allowed: `mv ~/.config
+  $PROJECT/c` put the nested defaults into the read tree (measured on the
+  0.2.0-alpha.2 tree, macOS 27). What pinning does not do: it does not reach
+  paths outside the deny list, so under `strict_read` without `strict_fs` an
+  agent can move a readable-by-default directory into the read-allowed
+  project tree and read it there (A1r; measured on macOS 27 with the pins in
+  place, `tests/test_rename_pinning.py`). `strict_fs` closes that, since the
+  home is then not writable.
 
 ### B. Recording evasion — egress leaves without a log entry
 
@@ -226,6 +262,34 @@ risk.**
   read the key. Driftward protects what runs *under* it; whole-machine compromise or
   a hostile co-tenant is out of scope (§3). Per-machine key; a shared-team trust
   root is future work (LIMITATIONS §6).
+
+- **C3a. Reach the key by writing the code that reads it.**
+  Denying the agent *read* access to the home protects the key only while the
+  agent cannot *write* the trusted parent's code. The parent starts further
+  trusted Python processes on the agent's request (`mcp _serve` for a wrapped
+  server, `agent _serve` for a delegation); a module planted on their module
+  path, a rewritten file in an editable checkout or a virtual environment
+  inside the project, or a poisoned `__pycache__` runs outside the sandbox on
+  the next launch.
+  *Mitigation (every enforced session since 0.3.0a1):* every place the parent
+  and its `_serve` children load code from is write-denied to the sandbox
+  after all of the policy's own write rules; the names leading to that code
+  and to the home are pinned so they cannot be renamed away from their path
+  rules (A6); in a hooked session `_serve` is started with `-P` and a
+  `PYTHONPATH` without the working directory, and refuses to import a hook
+  from outside the protected trees before running it
+  (`driftward/codepath.py`, LIMITATIONS §14). The policy may opt an UNHOOKED
+  session out with `protect_trusted_code: false` (stderr says so; the
+  pinned names of the deny list, the home's among them, stay); a session
+  with a hook, where the parent also holds an authority layer's keys, keeps
+  the protection regardless.
+  *Residual:* for everything that is not Python's own code location (shared
+  libraries outside the interpreter prefix, shell start-up files, launch
+  agents) only `strict_fs` keeps the agent from planting code the user or the
+  parent later runs. A session that opted out is back to the 0.2 posture for
+  the trusted trees. The project policy file is in the project, which the
+  agent may write: an edit to it (an opt-out, a removed deny) takes effect on
+  the next session, as it always could.
 
 - **C4. Suppress the recorder — kill Driftward mid-session.**
   *Mitigation:* the agent is a child of the Driftward parent; killing the parent
@@ -292,7 +356,12 @@ risk.**
 **Driftward guarantees (under `driftward run`, macOS Seatbelt):**
 
 - Credential stores in the deny-list, and Driftward's own key/logs, are unreadable
-  by the agent.
+  by the agent, by their own name and by any other: aliases are canonicalized,
+  links into them are denied, and every directory and link on the way to them
+  is pinned so the tree cannot be renamed out from under its rule (A6; not
+  true of 0.2.0-alpha.2 for nested paths).
+- The Python environment that runs Driftward cannot be written by the agent
+  (C3a), unless the policy opts an unhooked session out.
 - Egress is pinned to the recording proxy — a direct socket to the outside fails
   closed, so recorded egress is complete on this platform.
 - Denied binaries cannot exec (by basename, anywhere).
@@ -325,6 +394,14 @@ risk.**
   rather than silently running unprotected. Egress is proxy-pinned via env, not a
   netns — the documented gap of §A3/B1. `driftward doctor` uses a canary write to
   prove the sandbox actually ran (not a false pass on a namespace failure).
+  A deny there is a mount, which moves with the directory entry, so the
+  ancestor-rename exposure of A6 does not apply; the names on the way to a
+  denied path or a trusted tree inside a writable tree are made mount points
+  so the old name cannot be reused. **That analysis was not executed on a
+  Linux host when 0.3.0a1 was written**; `driftward doctor` on Linux runs the
+  rename probe and is the measurement. A symbolic link on the way to such a
+  path inside a writable tree makes that whole tree read-only there (fail
+  closed; one literal rule on Seatbelt), and `runner.run` says so on stderr.
 
 ---
 
@@ -366,7 +443,9 @@ If any of these assumptions is false, the corresponding guarantees do not hold.
 
 | ID | Risk | Severity | Status |
 |----|------|----------|--------|
-| A1r | Reads outside the deny-list allowed unless `--strict-read` | Medium | By design; opt-in confinement shipped |
+| A1r | Reads outside the deny-list allowed unless `--strict-read`; under `--strict-read` without `strict_fs` a writable home directory can be moved into the read tree (A6; measured on macOS 27, and in 0.2.0-alpha.2 that reached the nested default denies) | Medium | By design; opt-in confinement shipped; pair with `strict_fs` |
+| A6r | Ancestor rename of a nested deny exposed the tree (0.2.0-alpha.2) | **High (fixed in 0.3.0a1)** | Pinned names in every enforced session; measured on macOS; Linux by reasoning, `doctor` measures there |
+| C3ar | Trusted-code write protection can be opted out for an unhooked session | Low–Medium | Explicit, digested policy change; stderr line; hooked sessions ignore it |
 | A3r/B1r | Linux egress bypass by a non-proxy client (no netns pin) | **High** | Open — roadmap: network-namespace pin |
 | A2r | Denied-binary masking is PATH-only on Linux | Low | Documented; macOS denies by basename |
 | C3r | Signing key readable by same-UID processes outside `driftward run` | Medium | Single-owner assumption; team trust root is future work |

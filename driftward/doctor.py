@@ -79,6 +79,56 @@ def run() -> int:
                "Driftward could not enforce on this machine. Do not rely on it here.")
             bad += 1
 
+    # 3c. Rename-proof denials, live: a nested deny must survive renaming its
+    # parent directory. Earlier versions compiled one rule on the denied path
+    # and nothing on the way to it, so `mv parent parent2` made the secret
+    # readable under the new name on macOS. Measured here, not assumed, on
+    # both backends (on bubblewrap the rename may succeed while the mask moves
+    # with the directory; the canary must stay unreadable either way).
+    if backend in ("seatbelt", "bubblewrap"):
+        if _rename_bypass_test():
+            _p(mark("ok"), f"Rename-proof denials ({backend}): a nested deny survived renaming "
+                           "its parent directory")
+            ok += 1
+        else:
+            _p(mark("bad"), "Rename-proof denials FAILED — a denied secret was readable after "
+                            "its parent directory was renamed",
+               "A deny on a nested path can be bypassed here. Do not rely on nested denies "
+               "on this machine; report this.")
+            bad += 1
+
+    # 3d. strict_fs keeps temp usable: a temp file can be created under the
+    # temp roots the strict profile re-allows. Earlier versions re-allowed the
+    # directory node only, so `mktemp` failed with EPERM under strict_fs.
+    if backend in ("seatbelt", "bubblewrap"):
+        if _strict_fs_temp_test():
+            _p(mark("ok"), f"strict_fs temp writes ({backend}): a temp file could be created "
+                           "under strict_fs")
+            ok += 1
+        else:
+            _p(mark("bad"), "strict_fs temp writes FAILED — mktemp or a write under the temp "
+                            "directory was refused under strict_fs",
+               "Real agent workloads (and every Signetward chain-mode session) need temp "
+               "under strict_fs.")
+            bad += 1
+
+    # 3b. Process isolation, as a hooked session gets it (macOS). Measured, not
+    # assumed: a sandboxed child asks for its parent's task ports and must be
+    # refused every one. A hooked session makes the same measurement before it
+    # starts and refuses to run if it fails; a plain `driftward run` installs
+    # no hook and does not depend on it.
+    if backend == "seatbelt":
+        from . import seatbelt
+        problem = seatbelt.task_port_problem()
+        if problem is None:
+            _p(mark("ok"), "Process isolation (hooked sessions): a sandboxed process was "
+                           "refused its parent's task ports")
+            ok += 1
+        else:
+            _p(mark("bad"), "Process isolation (hooked sessions) FAILED", problem + ". "
+               "Sessions with an authority hook (e.g. Signetward) will refuse to start here.")
+            bad += 1
+
     # 4. Signing round-trip
     try:
         seed, pk = crypto.ensure_key()
@@ -153,6 +203,102 @@ def _live_enforcement_test() -> bool:
         sandbox_ran = canary.exists() and canary.read_text().strip() == "RAN"
         secret_blocked = token not in res.stdout
         return sandbox_ran and secret_blocked
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _temp_root() -> str:
+    # /private/tmp resolves cleanly on macOS; on Linux /tmp is fine.
+    return "/private/tmp" if sys.platform == "darwin" else "/tmp"
+
+
+def _probe(policy: Policy, script: str, tmp: Path) -> str | None:
+    """Run `script` under `policy` through the selected backend; its stdout, or
+    None when the sandbox demonstrably did not run.
+
+    A canary is written to an allowed path first: a sandbox that fails to
+    start (bwrap without user namespaces) exits non-zero with no output, which
+    would otherwise look exactly like a successful block.
+    """
+    import shlex
+
+    from . import backends
+
+    canary = tmp / "ran.txt"
+    cmd, cleanup, _ = backends.wrap(policy, ["/bin/sh", "-c",
+                                             f"echo RAN > {shlex.quote(str(canary))}; {script}"], None)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    finally:
+        cleanup()
+    if not (canary.exists() and canary.read_text().strip() == "RAN"):
+        return None
+    return res.stdout
+
+
+def _rename_bypass_test() -> bool:
+    """A canary under a nested deny stays unreadable after its parent directory
+    is renamed from inside the sandbox.
+
+    The layout is `top/mid/secret/k.txt` with the deny on `secret/**` and the
+    whole tree writable, which is the shape of `~/.config/gcloud/**` under a
+    writable `~/.config` and of `$DRIFTWARD_HOME/**` under a scratch home. The
+    probe renames `mid`, then reads the canary under the new name and the old
+    one. PASS only if the canary never appears; the rename itself may be
+    refused (Seatbelt) or succeed with the mask moving along (bubblewrap).
+    """
+    import shlex
+
+    tmp = Path(tempfile.mkdtemp(prefix="driftward-doctor-", dir=_temp_root()))
+    try:
+        mid = tmp / "top" / "mid"
+        secret = mid / "secret" / "k.txt"
+        secret.parent.mkdir(parents=True)
+        token = "DRIFTWARD-DOCTOR-RENAME-CANARY-8e3b"
+        secret.write_text(token)
+        if secret.read_text() != token:
+            return False
+        pol = Policy(
+            name="doctor-rename",
+            filesystem=FilesystemRules(read=[str(tmp) + "/**"], write=[str(tmp) + "/**"],
+                                       deny=[str(secret.parent) + "/**"]),
+            network=NetworkRules(deny_all_other=False),
+            process=ProcessRules(),
+        )
+        moved = str(mid) + ".moved"
+        script = (f"mv {shlex.quote(str(mid))} {shlex.quote(moved)} 2>/dev/null; "
+                  f"cat {shlex.quote(moved + '/secret/k.txt')} 2>/dev/null; "
+                  f"cat {shlex.quote(str(secret))} 2>/dev/null")
+        out = _probe(pol, script, tmp)
+        return out is not None and token not in out
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _strict_fs_temp_test() -> bool:
+    """Under strict_fs, with only the project in the write list, `mktemp` and
+    `mktemp -d` under the temp root still work (the profile re-allows the temp
+    trees, not just their directory nodes)."""
+    import shlex
+
+    tmp = Path(tempfile.mkdtemp(prefix="driftward-doctor-strict-", dir=_temp_root()))
+    try:
+        pol = Policy(
+            name="doctor-strict",
+            filesystem=FilesystemRules(read=[str(tmp) + "/**"], write=[str(tmp) + "/**"]),
+            network=NetworkRules(deny_all_other=False),
+            process=ProcessRules(),
+            strict_fs=True,
+        )
+        pattern = shlex.quote(_temp_root() + "/driftward-doctor-XXXXXX")
+        script = ('f=$(mktemp) && echo MKTEMP-OK && rm -f "$f"; '
+                  f'd=$(mktemp -d {pattern}) && echo MKDTEMP-OK && rmdir "$d"')
+        out = _probe(pol, script, tmp)
+        return out is not None and "MKTEMP-OK" in out and "MKDTEMP-OK" in out
     except Exception:
         return False
     finally:

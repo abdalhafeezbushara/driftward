@@ -28,6 +28,13 @@ SAFE_BASE = {
 DRIFTWARD_CONTROL_VARS = {
     "DRIFTWARD_HOME", "DRIFTWARD_SESSION", "DRIFTWARD_ACTIVE",
     "DRIFTWARD_MCP_BROKER", "DRIFTWARD_MCP_TOKEN",
+    # Set by a broker for the trusted `_serve` child it starts (the session's
+    # write-protected code trees; see codepath.TRUSTED_CODE_ENV). It is absent
+    # from every other process, so an unhooked session is unaffected.
+    "DRIFTWARD_TRUSTED_CODE",
+    # Where a `_serve` child goes after it started (mcp_broker.SERVE_CWD_ENV);
+    # `_serve` removes it from its environment before it runs anything.
+    "DRIFTWARD_SERVE_CWD",
 }
 
 def provider_keys_for(agent: str | None) -> set[str]:

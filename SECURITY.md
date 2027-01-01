@@ -35,6 +35,30 @@ Known and documented limits (not vulnerabilities) live in
 denial-only, egress recording assumes proxy-honoring clients, and Driftward does
 not inspect TLS payloads by design.
 
+## Advisories
+
+- **0.2.0-alpha.2: a nested filesystem deny could be bypassed by renaming an
+  ancestor directory (macOS Seatbelt).** A deny was compiled as one rule on
+  the denied path; Seatbelt matches the path at access time, so wherever the
+  parent of a denied path was writable a sandboxed process could
+  `mv ~/.config ~/.c` and read `~/.c/gcloud/…`. Affected:
+  `~/.config/gcloud/**`, `~/.docker/config.json`, any user deny below an
+  agent-writable directory, and a `DRIFTWARD_HOME` under such a directory;
+  in the default write posture, under `strict_fs` when the write list covered
+  the parent, and under `--strict-read`, where writes stay allow-by-default
+  and the project is read-allowed (`mv ~/.config $PROJECT/c; cat
+  $PROJECT/c/gcloud/…` read the nested defaults; measured on the
+  0.2.0-alpha.2 tree on macOS 27). Not affected: the top-level defaults
+  (`~/.ssh`, `~/.aws`, …), whose only ancestor is the home directory, the
+  `**/.env` rules, and `strict_fs` with the parent outside the write list.
+  Fixed in 0.3.0a1 (every directory and link on the way to a denied path is
+  pinned in every enforced session; measured by `driftward doctor`). What the
+  fix does not change: under `--strict-read` without `strict_fs` a directory
+  that is not denied at all (`~/Documents`) can still be moved into the
+  project's read tree and read there (measured; docs/LIMITATIONS.md item 0);
+  `strict_fs` is the answer there. Reported and fixed internally, before the
+  first PyPI release; see the CHANGELOG and docs/THREAT_MODEL.md A6.
+
 ## What Driftward itself does
 
 Driftward sends no telemetry and makes no Driftward-controlled outbound connections

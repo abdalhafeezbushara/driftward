@@ -78,9 +78,18 @@ def is_trusted(public_key: str) -> bool:
 
 
 def trust_key(public_key: str, label: str = "") -> dict:
+    from . import crypto
+
     public_key = public_key.strip().lower()
     if len(public_key) != 64 or any(c not in "0123456789abcdef" for c in public_key):
         raise RegistryError("a trusted key must be a 64-character hex Ed25519 public key")
+    # A small-order key (the identity point among them) verifies attacker-chosen
+    # signatures for any message, so trusting one would turn "signed by a key I
+    # trust" into "signed by anyone". Refuse at the door; `crypto.verify` also
+    # refuses, but the trust store must not carry a key that can never be safe.
+    if crypto.is_small_order(bytes.fromhex(public_key)):
+        raise RegistryError("refusing to trust a small-order Ed25519 public key: "
+                            "it would verify any signature")
     keys = [k for k in trusted_keys() if k.get("public_key") != public_key]
     record = {"public_key": public_key, "label": label, "added_at": round(time.time(), 3)}
     keys.append(record)

@@ -10,6 +10,7 @@
   driftward baseline approve|show|verify              manage signed approved behavior
   driftward diff [LOG] [--baseline NAME]              compare with approved behavior
   driftward mcp list|run|wrap|unwrap [--config F]     confine MCP servers as principals
+  driftward agent delegate --to NAME [--request JSON] [-- ARGS]  (inside a session) start a registered agent
   driftward registry publish|trust|verify|list|install  share/adopt signed baselines
   driftward agents                                    list supported AI tools
   driftward init   [AGENT]                            scaffold a project .driftward.yaml
@@ -25,14 +26,49 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
-from . import __version__, agents as agentmod, seatbelt
-from .policy import default_policy, load
-from .recorder import verify_log
-from .report import build_report
-from .runner import _session_dir, run
+from . import __version__
+
+# Everything else is imported where it is used, not here. Two commands run
+# INSIDE the agent's sandbox as plain relays (`mcp shim`, `agent delegate`), one
+# process per wrapped-server launch, inside whatever startup budget the agent's
+# MCP client has. They need this module and `mcp_broker`; importing the whole
+# CLI graph first (policy, sandbox compiler, proxy, recorder, reports, about
+# sixteen modules) made every launch pay for code it never runs, and on a slow
+# or contended file system that cold start alone has exceeded a caller's
+# timeout before the shim ever reached the broker.
+_LAZY_ATTRIBUTES = {
+    "agentmod": ("agents", None), "seatbelt": ("seatbelt", None),
+    "default_policy": ("policy", "default_policy"), "load": ("policy", "load"),
+    "verify_log": ("recorder", "verify_log"), "build_report": ("report", "build_report"),
+    "_session_dir": ("runner", "_session_dir"),
+}
+
+
+def __getattr__(name: str):
+    """The names this module used to import eagerly, still reachable as attributes."""
+    target = _LAZY_ATTRIBUTES.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    module = importlib.import_module("." + target[0], __package__)
+    return module if target[1] is None else getattr(module, target[1])
+
+
+def run(*args, **kwargs):
+    """`runner.run`, resolved at call time.
+
+    Kept as a module attribute because every command below calls this name:
+    a test (or a layer that must force record mode) replaces `cli.run` and all
+    of them follow.
+    """
+    from . import runner
+
+    return runner.run(*args, **kwargs)
 
 
 def _resolve(agent_name: str | None, policy_path: str | None, child: list[str]):
@@ -44,7 +80,8 @@ def _resolve(agent_name: str | None, policy_path: str | None, child: list[str]):
     """
     import os
 
-    from . import config
+    from . import agents as agentmod, config
+    from .policy import default_policy, load
 
     workdir = os.getcwd()
     agent = None
@@ -78,6 +115,8 @@ def _resolve(agent_name: str | None, policy_path: str | None, child: list[str]):
 
 
 def _latest_log() -> Path | None:
+    from .runner import _session_dir
+
     logs = sorted(_session_dir().glob("*.log"))
     return logs[-1] if logs else None
 
@@ -90,6 +129,8 @@ def _resolve_log(arg: str | None) -> Path | None:
     p = Path(arg)
     if p.exists():
         return p
+    from .runner import _session_dir
+
     candidate = _session_dir() / (arg if arg.endswith(".log") else arg + ".log")
     return candidate if candidate.exists() else None
 
@@ -162,7 +203,8 @@ def cmd_record(args, child):
 
 def cmd_init(args, _child):
     import os
-    from .policy import to_yaml
+    from . import agents as agentmod
+    from .policy import default_policy, to_yaml
 
     target = Path(os.getcwd()) / ".driftward.yaml"
     if target.exists() and not args.force:
@@ -184,6 +226,8 @@ def cmd_init(args, _child):
 
 
 def cmd_agents(_args, _child):
+    from . import agents as agentmod
+
     rows = agentmod.describe_all()
     print(f"{'AGENT':<10} {'INSTALLED':<10} {'HOSTS':<6} NAME")
     print("-" * 60)
@@ -207,6 +251,7 @@ def cmd_doctor(_args, _child):
 
 
 def cmd_profile(args, child):
+    from . import agents as agentmod
     from .profiler import profile
     from .policy import to_yaml
 
@@ -435,9 +480,213 @@ def _bridge_env(server) -> dict:
     return env
 
 
+def _import_hook(spec):
+    """Import a hook named as 'module:attr' (attr may be dotted).
+
+    Every failure becomes ValueError so `_serve` exits 2 before a session is
+    recorded. Any exception the module raises while importing is included:
+    whatever the cause, a server must never run unprotected when a hook was
+    requested for it.
+
+    The import never trusts the working directory. `_serve` runs in the
+    trusted parent with the project as cwd, and the project is writable by the
+    agent and by the wrapped server; a hook package planted there would run
+    outside every sandbox and could authorise anything. The broker launches
+    `_serve` with `-P` for the same reason; this is the second line, for a
+    `_serve` started any other way.
+
+    The working directory is only one of the places Python looks. When the
+    broker that started this process named the session's trusted code
+    (`codepath.TRUSTED_CODE_ENV`: the trees its sandboxes cannot write), the
+    hook is imported from those trees or not at all, and each module on the
+    way is located and checked BEFORE any of its code runs
+    (`_import_trusted`). A module that resolves anywhere else, through a
+    PYTHONPATH entry the session does not protect or a path the agent could
+    write, is refused instead of executed.
+    """
+    from . import codepath
+
+    if not isinstance(spec, str) or ":" not in spec:
+        raise ValueError(f"invalid MCP rpc hook reference {spec!r} (expected module:attr)")
+    module_name, _, attr_path = spec.partition(":")
+    parts = attr_path.split(".")
+    if not all(part.isidentifier() for part in [*module_name.split("."), *parts]):
+        raise ValueError(f"invalid MCP rpc hook reference {spec!r} (expected module:attr)")
+    try:
+        with _cwd_off_sys_path():
+            target = _import_trusted(module_name, codepath.trees_from_env())
+        for part in parts:
+            target = getattr(target, part)
+    except (Exception, SystemExit) as exc:
+        raise ValueError(f"cannot load MCP rpc hook {spec!r}: "
+                         f"{type(exc).__name__}: {exc}") from exc
+    if not callable(target):
+        raise ValueError(f"MCP rpc hook {spec!r} is not callable")
+    return target
+
+
+def _require_trusted_origin(name: str, origin, locations, trees: list[str]) -> None:
+    """Raise ImportError unless module `name` lives inside one of `trees`.
+
+    `origin` is the module's file and `locations` a package's search path.
+    Both must resolve (symbolic links followed) inside a tree the session
+    write-protects. A module without a file of its own (built in, frozen, a
+    namespace package) is refused: there is nothing to check, and a namespace
+    package is assembled from every matching directory on the path, which is
+    exactly the shadowing this guards against.
+    """
+    import os
+    from . import codepath
+
+    paths = [origin] if isinstance(origin, str) else []
+    if not paths or not os.path.isabs(origin) or not os.path.exists(origin):
+        raise ImportError(f"hook module {name!r} has no file of its own to verify")
+    if locations is not None:
+        paths.extend(str(entry) for entry in locations)
+    for path in paths:
+        if codepath.covering_tree(path, trees) is None:
+            raise ImportError(
+                f"hook module {name!r} is outside the session's trusted code: {path}")
+
+
+def _import_trusted(module_name: str, trees):
+    """Import `module_name`; with `trees`, only from inside them.
+
+    `trees` is None when the launching broker named no trusted code (an
+    unhooked session imports no hook; a `_serve` started by hand has nothing
+    to compare with): the import is then the plain one. Otherwise the dotted
+    name is walked from the top. `find_spec` locates a module without running
+    it (its parents were imported, and checked, on the previous step), the
+    location is checked, and only then is the module imported; the loaded
+    module is checked once more, so a finder that answered one location and
+    loaded from another does not get through.
+    """
+    import importlib
+    import importlib.util
+
+    if trees is None:
+        return importlib.import_module(module_name)
+    names = module_name.split(".")
+    module = None
+    for depth in range(1, len(names) + 1):
+        name = ".".join(names[:depth])
+        if name not in sys.modules:
+            found = importlib.util.find_spec(name)
+            if found is None:
+                raise ImportError(f"No module named {name!r}")
+            _require_trusted_origin(name, found.origin, found.submodule_search_locations, trees)
+        module = importlib.import_module(name)
+        _require_trusted_origin(name, getattr(module, "__file__", None),
+                                getattr(module, "__path__", None), trees)
+    return module
+
+
+def _enter_serve_directory() -> None:
+    """Leave the directory a broker started this `_serve` in, safely.
+
+    The broker starts `_serve` in `$DRIFTWARD_HOME` and names the session's
+    working directory in the environment (`mcp_broker._spawn_serve` says
+    why). Before changing to it, every module-path entry that is not absolute
+    is dropped: from the moment the working directory is the project, a
+    relative entry would mean "a directory inside the project", which the
+    agent can write. The order matters; the entries go first.
+
+    Without the variable (`_serve` started by hand, or in-process by a test)
+    nothing is changed: there is no directory to go to, and the caller's own
+    module path is not this function's to edit.
+    """
+    import os
+    from . import mcp_broker
+
+    target = os.environ.pop(mcp_broker.SERVE_CWD_ENV, None)
+    if target is None:
+        return
+    sys.path[:] = [entry for entry in sys.path
+                   if not isinstance(entry, str) or os.path.isabs(entry)]
+    os.chdir(target)
+
+
+def _is_cwd_entry(entry) -> bool:
+    """True for the sys.path entries that mean 'the current directory'."""
+    import os
+
+    if not isinstance(entry, str):
+        return False
+    if entry in ("", "."):
+        return True
+    try:
+        return os.path.realpath(entry) == os.path.realpath(os.getcwd())
+    except OSError:
+        return False
+
+
+class _cwd_off_sys_path:
+    """Remove every spelling of the cwd from sys.path for the duration."""
+
+    def __enter__(self):
+        self._saved = list(sys.path)
+        sys.path[:] = [entry for entry in sys.path if not _is_cwd_entry(entry)]
+        return self
+
+    def __exit__(self, *exc):
+        sys.path[:] = self._saved
+        return False
+
+
+def _grant_hooks(payload: dict):
+    """Resolve the optional decision hook a broker grant names (PR-2, R3).
+
+    A grant may carry {"hooks": {"rpc": "module:attr", "config": {...}},
+    "binding": {...}}; unknown keys are ignored. Returns (hook, binding,
+    config). Without a hooks block, or without "rpc" inside it, the result is
+    (None, None, None) and `_serve` behaves exactly as before.
+    """
+    hooks = payload.get("hooks")
+    if hooks is None:
+        return None, None, None
+    if not isinstance(hooks, dict):
+        raise ValueError("MCP broker grant has a malformed hooks block")
+    spec = hooks.get("rpc")
+    if spec is None:
+        return None, None, None
+    config = hooks.get("config")
+    if config is not None and not isinstance(config, dict):
+        raise ValueError("MCP broker grant hook config must be an object")
+    binding = payload.get("binding")
+    if binding is not None and not isinstance(binding, dict):
+        raise ValueError("MCP broker grant binding must be an object")
+    return _import_hook(spec), binding, config
+
+
+def _with_grant_hooks(policy, payload: dict, rpc_hook):
+    """The server session's policy, with the grant's hook block folded in.
+
+    `_serve` synthesises the server's policy from mcp.policy_for, so on its own
+    the session's policy_sha256 (and the policy_sha256 a hook copies into its
+    decision records) identifies only the sandbox profile. The hooks block
+    {"rpc", "config"} is what decides each request, so it is carried in
+    `extensions["hooks"]`, which to_dict digests: two launches under different
+    allow-lists get different policy digests, and a sealed decision is bound
+    to the configuration it was made under. Without a hook the policy is
+    untouched and the digest is exactly what it was before.
+    """
+    if rpc_hook is None:
+        return policy
+    from dataclasses import replace
+    return replace(policy, extensions={**policy.extensions, "hooks": payload.get("hooks")})
+
+
 def cmd_mcp(args, child):
     import json
     import os
+
+    if args.mcp_cmd == "shim" and os.environ.get("DRIFTWARD_MCP_BROKER"):
+        # The common case, inside the agent's sandbox: a relay to the parent
+        # broker. It needs nothing below, so it leaves before those imports.
+        from . import mcp_broker
+
+        return mcp_broker.run_shim(args.name, args.config, args.definition)
+
     from . import mcp
     from .policy import load
 
@@ -502,6 +751,8 @@ def cmd_mcp(args, child):
         import stat
         from .runner import _driftward_home
 
+        _enter_serve_directory()
+
         grant = Path(args.grant)
         grants_root = (_driftward_home() / "mcp-grants").resolve()
         resolved = grant.resolve()
@@ -510,17 +761,24 @@ def cmd_mcp(args, child):
         mode = grant.stat().st_mode
         if not stat.S_ISREG(mode) or mode & 0o077:
             raise ValueError("MCP broker grant is not a private regular file")
-        server = mcp.McpServer.from_grant(json.loads(grant.read_text(encoding="utf-8")))
+        payload = json.loads(grant.read_text(encoding="utf-8"))
+        server = mcp.McpServer.from_grant(payload)
+        # The hook is imported here, in the trusted parent, before anything is
+        # recorded or launched; an import failure exits 2 with no session.
+        rpc_hook, rpc_binding, rpc_config = _grant_hooks(payload)
         if server.remote:
-            return run(mcp.bridge_command(server), mcp.remote_policy_for(server, os.getcwd()),
+            pol = mcp.remote_policy_for(server, os.getcwd())
+            return run(mcp.bridge_command(server), _with_grant_hooks(pol, payload, rpc_hook),
                        enforce=True, subject=mcp.subject_for(server),
-                       env_overrides=_bridge_env(server), enable_mcp_broker=False)
+                       env_overrides=_bridge_env(server), enable_mcp_broker=False,
+                       rpc_hook=rpc_hook, rpc_binding=rpc_binding, rpc_config=rpc_config)
         if not server.command:
             raise ValueError("broker grants must describe a launchable server")
         pol = mcp.policy_for(server, os.getcwd())
-        return run(server.launch_command(), pol, enforce=True,
-                   subject=mcp.subject_for(server), env_overrides=mcp.resolve_env(server),
-                   enable_mcp_broker=False)
+        return run(server.launch_command(), _with_grant_hooks(pol, payload, rpc_hook),
+                   enforce=True, subject=mcp.subject_for(server), env_overrides=mcp.resolve_env(server),
+                   enable_mcp_broker=False,
+                   rpc_hook=rpc_hook, rpc_binding=rpc_binding, rpc_config=rpc_config)
 
     if args.mcp_cmd == "run":
         server = mcp.find(args.name, [args.config] if args.config else None)
@@ -569,6 +827,211 @@ def cmd_mcp(args, child):
         print(f"driftward: would {args.mcp_cmd} {len(changed)} server(s): {', '.join(changed)}. "
               "Re-run with --write to apply (a .bak backup is kept).", file=sys.stderr)
     return 0
+
+
+# A delegated session's stamp, as the broker generates it (lower case, no path
+# separator, cannot start with a dot). The stamp names the session log, so a
+# grant must never be able to point it outside the sessions directory.
+_CHILD_SESSION = re.compile(r"[a-z0-9][a-z0-9._-]{7,63}")
+MAX_AGENT_GRANT_BYTES = 16 * 1024 * 1024
+
+
+def _read_agent_grant(raw_path: str) -> dict:
+    """Read one agent grant, or raise ValueError; never follows a link.
+
+    The same rules as `mcp _serve`, for the same reason: `_serve` must never
+    treat an arbitrary path as a grant, or an agent could point it at any file
+    it can name. The file must sit directly in $DRIFTWARD_HOME/agent-grants
+    (a directory no sandbox can read or write), be a regular file that is not
+    a symbolic link, belong to this user and carry no group or other bits. It
+    is opened with O_NOFOLLOW and judged by fstat on the open descriptor, so
+    what was checked is what is read.
+    """
+    import json
+    import os
+    import stat
+    from .runner import _driftward_home
+
+    grant = Path(raw_path)
+    grants_root = (_driftward_home() / "agent-grants").resolve()
+    if grant.resolve().parent != grants_root or grant.is_symlink():
+        raise ValueError("invalid agent grant path")
+    try:
+        fd = os.open(str(grant), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise ValueError(f"agent grant cannot be opened: {type(exc).__name__}") from exc
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+                or info.st_uid != os.getuid()):
+            raise ValueError("agent grant is not a private regular file")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_AGENT_GRANT_BYTES:
+                raise ValueError("agent grant is too large")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("agent grant is not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("agent grant must be a JSON object")
+    return payload
+
+
+def _agent_session(payload: dict):
+    """(argv, policy, run keyword arguments) for a delegated session, or ValueError.
+
+    Everything is checked before anything is imported, recorded or launched,
+    and every check is a second line behind the broker that wrote the grant:
+
+    * `kind` is `agent` and the member set is exactly the published one;
+    * the definition's digest is recomputed (`AgentDefinition.from_grant`), so
+      an edited argv is refused;
+    * extra arguments are accepted only for a definition that allows them;
+    * the policy is rebuilt with the JSON policy loader and its digest must
+      equal `policy_sha256`: the child runs under the delegating session's
+      configured policy, not under something that merely resembles it;
+    * the session stamp is a plain lower-case name and no log exists under it
+      (a recorder would truncate a sealed log);
+    * the grant names both the launch and the delegate hook. A child session
+      must run behind the same gates as its parent; one with fewer gates would
+      be an escalation.
+
+    There is no MCP config path and no record-only fallback in the result: a
+    delegated session reads no config file and never runs without a sandbox.
+    """
+    import json
+    from . import mcp_broker
+    from .agentdef import AgentDefinition, checked_args
+    from .policy import loads as load_policy_text
+    from .runner import _driftward_home, _policy_digest
+
+    if payload.get("kind") != "agent":
+        raise ValueError("agent grant is not an agent grant")
+    if set(payload) != set(mcp_broker.AGENT_GRANT_KEYS):
+        raise ValueError("agent grant has missing or unknown members")
+    definition = AgentDefinition.from_grant(payload)
+    if not isinstance(payload["extra_args"], list):
+        raise ValueError("agent grant extra_args must be a list of strings")
+    extra_args = list(checked_args(payload["extra_args"], "agent grant extra_args",
+                                   allow_empty=True, allow_empty_items=True))
+    if extra_args and not definition.allow_extra_args:
+        raise ValueError("agent grant carries extra arguments its definition does not accept")
+    if not isinstance(payload["policy"], dict) or not isinstance(payload["policy_sha256"], str):
+        raise ValueError("agent grant policy is malformed")
+    policy = load_policy_text(json.dumps(payload["policy"]))
+    if _policy_digest(policy) != payload["policy_sha256"]:
+        raise ValueError("agent grant policy digest does not match")
+    session = payload["session"]
+    if not isinstance(session, str) or not _CHILD_SESSION.fullmatch(session):
+        raise ValueError("agent grant session is not a valid session stamp")
+    import os
+    if os.path.lexists(_driftward_home() / "sessions" / f"{session}.log"):
+        raise ValueError("agent grant names a session that already has a log")
+    for member in ("agent", "parent_session", "chain_sha256"):
+        value = payload[member]
+        if value is not None and (not isinstance(value, str) or "\x00" in value):
+            raise ValueError(f"agent grant {member} must be a string or null")
+    if payload["binding"] is not None and not isinstance(payload["binding"], dict):
+        raise ValueError("agent grant binding must be an object or null")
+    hooks = payload["hooks"]
+    if (not isinstance(hooks, dict) or not isinstance(hooks.get("launch"), str)
+            or not isinstance(hooks.get("delegate"), str)):
+        raise ValueError("agent grant must name the launch and delegate hooks")
+    if not isinstance(payload["agent_defs"], list):
+        raise ValueError("agent grant agent_defs must be a list")
+    agent_defs = [AgentDefinition.from_grant(item) for item in payload["agent_defs"]]
+    # Imported here, in the trusted parent, with the working directory off
+    # sys.path and only from the trusted code the delegating broker named; a
+    # failure exits 2 before any session exists.
+    broker_hooks = {"launch": _import_hook(hooks["launch"]),
+                    "delegate": _import_hook(hooks["delegate"]),
+                    "hook_spec": hooks}
+    kwargs = {
+        "enforce": True, "agent": payload["agent"],
+        "subject": {"name": definition.name, "kind": "agent",
+                    "definition_sha256": definition.definition_sha256},
+        "session": session, "mcp_snapshot": payload["mcp_snapshot"],
+        "broker_hooks": broker_hooks, "agent_defs": agent_defs,
+    }
+    if isinstance(payload["chain_sha256"], str):
+        # The child's own chain digest, and nothing else of a chain: chain
+        # bytes are never placed in any environment.
+        kwargs["env_overrides"] = {mcp_broker.CHAIN_DIGEST_ENV: payload["chain_sha256"]}
+    return list(definition.argv) + extra_args, policy, kwargs
+
+
+class _terminate_as_interrupt:
+    """While active, SIGTERM unwinds like Ctrl-C instead of killing the process.
+
+    A delegated session's trusted parent (`agent _serve`) is stopped by its
+    own parent's broker with SIGTERM to the process group. Dying on the spot
+    would leave this session's log unsealed and, worse, its own broker's
+    children (MCP servers, further delegated agents, each in its own process
+    group) running with nobody to stop them. Raising KeyboardInterrupt lets
+    runner.run take its interrupt path: terminate the agent, close the broker
+    (which terminates those children) and seal the log.
+    """
+
+    def __enter__(self):
+        import signal
+
+        def handler(_signum, _frame):
+            raise KeyboardInterrupt
+
+        try:
+            self._previous = signal.signal(signal.SIGTERM, handler)
+        except ValueError:      # not the main thread: nothing to install
+            self._previous = None
+        return self
+
+    def __exit__(self, *exc):
+        import signal
+
+        if self._previous is not None:
+            signal.signal(signal.SIGTERM, self._previous)
+        return False
+
+
+def cmd_agent(args, child):
+    import json
+    from . import mcp_broker
+
+    if args.agent_cmd == "delegate":
+        request = {}
+        if args.request is not None:
+            try:
+                request = json.loads(args.request)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError("--request must be a JSON object") from exc
+            if not isinstance(request, dict):
+                raise ValueError("--request must be a JSON object")
+        try:
+            return mcp_broker.run_delegate(args.to, request, list(child))
+        except mcp_broker.DelegateRefused as exc:
+            # The parent decided; this process holds no key and no authority.
+            print(f"driftward: delegation refused: {exc}", file=sys.stderr)
+            return 3
+        except OSError as exc:
+            raise RuntimeError(f"cannot reach the parent broker: {exc}") from exc
+
+    # _serve: the trusted parent of one delegated agent session. It was started
+    # by the delegating broker (unsandboxed, `-P`), and gives the child its OWN
+    # recorder, sandbox, proxy, broker and broker token. The child's
+    # environment is built by childenv from this process's environment, which
+    # is the trusted parent's, never from the calling agent's.
+    _enter_serve_directory()
+    argv, policy, kwargs = _agent_session(_read_agent_grant(args.grant))
+    with _terminate_as_interrupt():
+        return run(argv, policy, **kwargs)
 
 
 def cmd_registry(args, _child):
@@ -775,6 +1238,8 @@ def cmd_report(args, _child):
     if not log or not log.exists():
         print("driftward: no session log found.", file=sys.stderr)
         return 1
+    from .report import build_report
+
     print(build_report(log))
     return 0
 
@@ -784,6 +1249,8 @@ def cmd_verify(args, _child):
     if not log or not log.exists():
         print("driftward: no session log found.", file=sys.stderr)
         return 1
+    from .recorder import verify_log
+
     ok, msg = verify_log(log, expect_pubkey=args.pubkey)
     print(("VERIFIED  " if ok else "FAILED    ") + msg)
     return 0 if ok else 3
@@ -801,6 +1268,8 @@ def cmd_key(_args, _child):
 def cmd_policy(args, _child):
     import json
     import os
+    from . import agents as agentmod, seatbelt
+    from .policy import default_policy, load
 
     if args.agent:
         agent = agentmod.get(args.agent)
@@ -941,6 +1410,18 @@ def build_parser() -> argparse.ArgumentParser:
                             choices=["streamable-http", "sse"])
     mcp_bridge.set_defaults(func=cmd_mcp)
 
+    dele = sub.add_parser("agent", help="start a registered agent as a delegated session")
+    agent_sub = dele.add_subparsers(dest="agent_cmd", required=True)
+    agent_delegate = agent_sub.add_parser(
+        "delegate", help="inside a session: ask the parent to start a registered agent")
+    agent_delegate.add_argument("--to", required=True, help="the registered agent definition name")
+    agent_delegate.add_argument("--request",
+                                help="a JSON object handed to the session's delegate hook")
+    agent_delegate.set_defaults(func=cmd_agent)
+    agent_serve = agent_sub.add_parser("_serve", help="internal parent-broker launcher for a delegated agent")
+    agent_serve.add_argument("--grant", required=True)
+    agent_serve.set_defaults(func=cmd_agent)
+
     reg = sub.add_parser("registry",
                          help="share/adopt signed, reviewed behavior baselines for MCP servers & skills")
     reg_sub = reg.add_subparsers(dest="registry_cmd", required=True)
@@ -1024,29 +1505,37 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
-    from .policy import PolicyError
-    from .behavior import BehaviorError
+def _raised_by(exc: BaseException, module: str, name: str) -> bool:
+    """True when `exc` is an instance of `<module>.<name>`.
 
+    The module is looked up, not imported: an exception of that class can only
+    exist if its module is already loaded, so a command that never touched the
+    module does not pay for importing it just to name the class.
+    """
+    cls = getattr(sys.modules.get(f"{__package__}.{module}"), name, None)
+    return cls is not None and isinstance(exc, cls)
+
+
+def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     driftward_args, child = _split_cmd(argv)
     parser = build_parser()
     args = parser.parse_args(driftward_args)
     try:
         return args.func(args, child)
-    except PolicyError as exc:
-        print(f"driftward: invalid policy — {exc}", file=sys.stderr)
-        print("  (policies use a minimal YAML subset; use block style, not "
-              "inline {..} maps. See examples/demo.policy.yaml)", file=sys.stderr)
-        return 2
-    except BehaviorError as exc:
-        print(f"driftward: behavior error — {exc}", file=sys.stderr)
-        return 2
     except FileNotFoundError as exc:
         print(f"driftward: file not found — {exc}", file=sys.stderr)
         return 2
     except (ValueError, RuntimeError) as exc:
-        print(f"driftward: {exc}", file=sys.stderr)
+        # PolicyError and BehaviorError are ValueErrors with their own wording.
+        if _raised_by(exc, "policy", "PolicyError"):
+            print(f"driftward: invalid policy — {exc}", file=sys.stderr)
+            print("  (policies use a minimal YAML subset; use block style, not "
+                  "inline {..} maps. See examples/demo.policy.yaml)", file=sys.stderr)
+        elif _raised_by(exc, "behavior", "BehaviorError"):
+            print(f"driftward: behavior error — {exc}", file=sys.stderr)
+        else:
+            print(f"driftward: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "driftward"
-version = "0.2.0a2"
+version = "0.3.0a1"
 description = "Least privilege and a flight recorder for AI coding agents."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -32,7 +32,7 @@ Issues = "https://github.com/abdalhafeezbushara/driftward/issues"
 driftward = "driftward.cli:main"
 
 [tool.setuptools]
-packages = ["driftward", "driftward.dashboard"]
+packages = ["driftward", "driftward.dashboard", "driftward.testing"]
 
 [tool.setuptools.package-data]
 driftward = ["dashboard/*"]

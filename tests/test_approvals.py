@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _support  # noqa: E402,F401  (private suite home; shared liveness bound)
 
 from driftward import approvals
 from driftward.proxy import _Decision

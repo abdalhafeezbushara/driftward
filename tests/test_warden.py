@@ -18,6 +18,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _support  # noqa: E402,F401  (private suite home; shared liveness bound)
 
 from driftward import policy as P
 from driftward import seatbelt
@@ -204,9 +206,18 @@ class SeatbeltEnforcement(unittest.TestCase):
         # Write inside the project: allowed.
         inside = self._run_under(prof, ["/usr/bin/touch", str(proj / "a.txt")])
         self.assertEqual(inside.returncode, 0, inside.stderr)
-        # Write outside: blocked.
-        outside = self._run_under(prof, ["/usr/bin/touch", str(self.tmp / "escape.txt")])
+        # Write outside: blocked. Changed deliberately in 0.3.0a1: the escape
+        # target used to be under /private/tmp, which strict_fs now re-allows
+        # as a tree (temp has to work; tests/test_rename_pinning.py). /var/tmp
+        # is world-writable and is not one of the re-allowed temp trees.
+        escape = Path("/private/var/tmp") / f"driftward-selftest-escape-{os.getpid()}.txt"
+        self.addCleanup(lambda: escape.unlink(missing_ok=True))
+        outside = self._run_under(prof, ["/usr/bin/touch", str(escape)])
         self.assertNotEqual(outside.returncode, 0)
+        self.assertFalse(escape.exists())
+        # And temp itself is writable even though the write list does not name it.
+        temp = self._run_under(prof, ["/usr/bin/touch", str(self.tmp / "temp-ok.txt")])
+        self.assertEqual(temp.returncode, 0, temp.stderr)
 
 
 if __name__ == "__main__":

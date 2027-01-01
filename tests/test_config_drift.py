@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _support  # noqa: E402,F401  (private suite home; shared liveness bound)
 
 from driftward import config
 from driftward.policy import Policy, NetworkRules, to_yaml, default_policy
@@ -55,7 +57,7 @@ class ProjectDiscovery(unittest.TestCase):
 class DriftDetection(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="driftward-drift-"))
-        os.environ["DRIFTWARD_HOME"] = str(self.home)
+        self._previous_home = _support.use_home(self.home)
         from driftward import sessions as sess
         importlib.reload(sess)
         self.sess = sess
@@ -74,7 +76,9 @@ class DriftDetection(unittest.TestCase):
         rec.seal({"exit_code": 0})
 
     def tearDown(self):
-        os.environ.pop("DRIFTWARD_HOME", None)
+        # Restored, never just removed: removing it sends every later test to
+        # the real ~/.driftward, whatever home the invoker exported.
+        _support.restore_home(self._previous_home)
         shutil.rmtree(self.home, ignore_errors=True)
 
     def test_drift_flags_new_host(self):

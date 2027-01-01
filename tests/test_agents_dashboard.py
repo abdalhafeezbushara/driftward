@@ -13,6 +13,8 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _support  # noqa: E402,F401  (private suite home; shared liveness bound)
 
 from driftward import agents
 
@@ -47,7 +49,7 @@ class AgentRegistry(unittest.TestCase):
 class SessionsAndDashboard(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="driftward-home-"))
-        os.environ["DRIFTWARD_HOME"] = str(self.home)
+        self._previous_home = _support.use_home(self.home)
         # Import after setting DRIFTWARD_HOME so sessions_dir points here.
         import importlib
         from driftward import sessions as sess
@@ -65,7 +67,9 @@ class SessionsAndDashboard(unittest.TestCase):
         rec.seal({"exit_code": 0})
 
     def tearDown(self):
-        os.environ.pop("DRIFTWARD_HOME", None)
+        # Restored, never just removed: removing it sends every later test to
+        # the real ~/.driftward, whatever home the invoker exported.
+        _support.restore_home(self._previous_home)
         import shutil
         shutil.rmtree(self.home, ignore_errors=True)
 

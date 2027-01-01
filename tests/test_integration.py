@@ -14,12 +14,14 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _support  # noqa: E402,F401  (private suite home; shared liveness bound)
 
 
 class FullPipeline(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="driftward-e2e-"))
-        os.environ["DRIFTWARD_HOME"] = str(self.home)
+        self._previous_home = _support.use_home(self.home)
         import importlib
         # Reload modules that cache DRIFTWARD_HOME-derived paths.
         from driftward import runner, sessions, recorder
@@ -30,7 +32,9 @@ class FullPipeline(unittest.TestCase):
         self.sessions = sessions
 
     def tearDown(self):
-        os.environ.pop("DRIFTWARD_HOME", None)
+        # Restored, never just removed: removing it sends every later test to
+        # the real ~/.driftward, whatever home the invoker exported.
+        _support.restore_home(self._previous_home)
         shutil.rmtree(self.home, ignore_errors=True)
 
     def test_record_run_produces_signed_verifiable_scored_session(self):

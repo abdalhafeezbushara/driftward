@@ -31,10 +31,18 @@ Driftward is a **transparent local wrapper that contains and records** an AI cod
 agent. Be clear-eyed about the boundary:
 
 - **Enforced under `driftward run` (macOS Seatbelt):** credential stores and Driftward's
-  own key/logs are unreadable; egress is pinned to the recording proxy (a single
+  own key/logs are unreadable, by their own name and by any other (aliases are
+  canonicalized, links into them are denied, and every directory on the way to
+  them is pinned so an agent cannot `mv` a parent and read the tree under a
+  new name; 0.2.0-alpha.2 did not pin, see the CHANGELOG); the Python
+  environment that runs Driftward cannot be written by the agent (so code
+  planted there never runs unsandboxed; `protect_trusted_code: false` opts a
+  hook-less session out); egress is pinned to the recording proxy (a single
   loopback port — other local services and Unix sockets are closed); denied
   binaries can't exec; environment credentials are scoped to the selected agent
   (arbitrary commands receive no provider keys unless policy explicitly opts in).
+  `driftward doctor` measures the deny, the rename and the `strict_fs` temp
+  behaviour live on your machine.
 - **Best-effort / not yet contained:** filesystem *reads* are allow-by-default
   minus the deny-list (not a read allow-list), matching how agent sandboxes stay
   compatible; `driftward record` (no `--run`) does **not** sandbox — it records only
@@ -43,6 +51,13 @@ agent. Be clear-eyed about the boundary:
 - **For genuinely untrusted skills, use the container detonation harness**
   (`detonate/`), not host-based `driftward run`/`driftward profile`. A single container
   boundary is strong but not absolute.
+- **Hook surface and delegated sessions (for authority layers built on
+  Driftward):** a delegated agent session runs under its caller's policy, with
+  one stated exception for reads under `strict_read`; a session with a hook
+  additionally measures its process isolation before it starts and cannot
+  opt out of the trusted-code write protection. What that does and does not
+  cover, and why a custody claim still needs `strict_fs`, is in
+  [docs/LIMITATIONS.md](docs/LIMITATIONS.md) items 12 to 14.
 
 In short: a solid guardrail for trusted-to-semi-trusted agents and a real
 recording/receipt layer — **not** a hardened sandbox for arbitrary malware. See
@@ -60,7 +75,12 @@ driftward doctor        # proves enforcement actually works on your machine
 ```
 
 No dependencies — just Python 3.11+. During development, `python3 -m driftward …`
-works without installing.
+works without installing; it drops the working directory from its own module
+path before importing anything, so the project you start it in is neither
+loaded from nor made read-only. (What `-m` imports before Driftward gets
+control is not covered: from a project an agent has been able to write, use
+the installed `driftward` command or `python3 -P -m driftward`; see
+docs/LIMITATIONS.md.)
 
 ## Quickstart
 
@@ -413,6 +433,13 @@ Linux support, a community policy registry).
 python3 -m unittest discover -s tests -v   # the full test suite
 driftward doctor                              # live enforcement self-test
 ```
+
+The suite never touches your `~/.driftward`: it runs against a private scratch
+home unless you export `DRIFTWARD_HOME` yourself. Keep a development checkout
+**off cloud-synced volumes** (iCloud Desktop/Documents, Dropbox, OneDrive):
+evicted source files make every file open a network round trip, and tests that
+start fresh interpreters from the checkout slow down by an order of magnitude
+(LIMITATIONS item 15).
 
 ## License
 

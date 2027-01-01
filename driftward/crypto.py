@@ -16,6 +16,7 @@ attacker measuring signing time.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -120,9 +121,26 @@ def sign(message: bytes, sk: bytes, pk: bytes) -> bytes:
 
 
 def _decodepoint(s: bytes):
+    """Decode a 32-byte point, strictly (RFC 8032 section 5.1.3).
+
+    Every point must have exactly one accepted encoding. Anything keyed on the
+    bytes of a key or a signature (trust-store lookups, chain digests, revocation
+    lists) would otherwise see two distinct byte strings for one point, so:
+
+    * y must be canonical: `y >= p` is rejected rather than reduced mod p. For
+      `y < 2^255 - p` the field also admits the alias `y + p`.
+    * x = 0 with the sign bit set is rejected: there is no "negative zero", and
+      accepting it would give the points with x = 0 (the identity among them)
+      a second encoding.
+    """
     y = int.from_bytes(s, "little") & ((1 << 255) - 1)
+    if y >= _q:
+        raise ValueError("non-canonical point encoding")
+    sign = _bit(s, _b - 1)
     x = _xrecover(y)
-    if x & 1 != _bit(s, _b - 1):
+    if x == 0 and sign:
+        raise ValueError("non-canonical point encoding")
+    if x & 1 != sign:
         x = _q - x
     P = (x, y, 1, (x * y) % _q)
     if not _isoncurve(P):
@@ -139,19 +157,129 @@ def _isoncurve(P) -> bool:
     )
 
 
+def _is_identity(P) -> bool:
+    x, y, z, t = P
+    return x % _q == 0 and (y - z) % _q == 0
+
+
+def _is_small_order(P) -> bool:
+    """True when P lies in the torsion subgroup (order divides the cofactor 8).
+
+    The check is algebraic — clear the cofactor and test for the identity — so
+    it covers all eight small-order points without a list of encodings that
+    could drift from the decoder. The test suite cross-checks it against the
+    known encodings.
+    """
+    return _is_identity(_scalarmult(P, 8))
+
+
+def is_small_order(pk: bytes) -> bool:
+    """True when `pk` encodes a small-order public key, which must never be trusted.
+
+    For such a key `h * A` is the identity for a large fraction of hashes h
+    (always, for the identity point), so the verification equation collapses to
+    `S * B == R` and anyone can produce a "signature" for any message. A key
+    that does not decode at all is not small-order — it is not a key, and
+    `verify` rejects it — so this returns False for it.
+    """
+    try:
+        return _is_small_order(_decodepoint(pk))
+    except (ValueError, IndexError, OverflowError):
+        return False
+
+
 def verify(signature: bytes, message: bytes, pk: bytes) -> bool:
+    """Verify an Ed25519 signature, strictly.
+
+    Beyond the group equation, three rejections make every accepted
+    (signature, key) pair unique for its message, which is what lets digests
+    and revocation lists be keyed on the bytes:
+
+    * `S >= L` is rejected (RFC 8032 section 5.1.7) so `S + L` is not a second
+      valid signature;
+    * non-canonical encodings of R and A are rejected by `_decodepoint`;
+    * a small-order A is rejected, because it verifies attacker-chosen
+      signatures for any message.
+    """
     if len(signature) != 64 or len(pk) != 32:
         return False
     try:
         R = _decodepoint(signature[:32])
         A = _decodepoint(pk)
+        if _is_small_order(A):
+            return False
         S = int.from_bytes(signature[32:], "little")
+        if S >= _L:
+            return False
         h = _Hint(signature[:32] + pk + message)
         x1, y1, z1, t1 = _scalarmult(_B, S)
         x2, y2, z2, t2 = _edwards_add(R, _scalarmult(A, h))
         return (x1 * z2 - x2 * z1) % _q == 0 and (y1 * z2 - y2 * z1) % _q == 0
     except (ValueError, IndexError, OverflowError):
         return False
+
+
+# ---- canonical JSON ----------------------------------------------------
+
+def canonical_json(obj) -> bytes:
+    """Serialize `obj` to the one byte string RFC 8785 (JCS) assigns to it.
+
+    This is for values that are *hashed or signed by others* (chain digests,
+    tool-list pins, decision records): two implementations must agree on the
+    bytes, so the output is compact, keys are sorted, and non-ASCII text is
+    emitted as UTF-8 rather than `\\uXXXX` escapes.
+
+    JCS-compatible for the subset: dict, list, str, int, bool, None. Floats are
+    refused with TypeError (including NaN and infinity) because their canonical
+    rendering is the one place implementations disagree; non-str keys are
+    refused rather than coerced; ints are emitted as-is, so a caller that needs
+    cross-language agreement keeps them within +-(2**53 - 1) as JCS requires.
+    Keys sort by UTF-16 code units as JCS specifies, which equals Python's
+    default code-point order unless a key contains a supplementary-plane
+    character. Lone surrogates are refused with ValueError.
+
+    The `_canon` helpers in recorder.py, behavior.py and registry.py keep
+    their `ensure_ascii=True` bytes on purpose: they are what every signed
+    baseline and sealed log in the wild was signed over.
+    """
+    parts: list[str] = []
+    _canonical_write(obj, parts)
+    try:
+        return "".join(parts).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"canonical_json: string is not valid Unicode: {exc.reason}") from None
+
+
+def _canonical_write(obj, out: list[str]) -> None:
+    if obj is None or obj is True or obj is False:
+        out.append(json.dumps(obj))
+    elif isinstance(obj, float):
+        raise TypeError("canonical_json: floats are not canonicalizable; use int or str")
+    elif isinstance(obj, int):
+        out.append(int.__repr__(obj))  # not str(): an IntEnum would print its name
+    elif isinstance(obj, str):
+        out.append(json.dumps(obj, ensure_ascii=False))
+    elif isinstance(obj, (list, tuple)):
+        out.append("[")
+        for i, item in enumerate(obj):
+            if i:
+                out.append(",")
+            _canonical_write(item, out)
+        out.append("]")
+    elif isinstance(obj, dict):
+        for key in obj:
+            if not isinstance(key, str):
+                raise TypeError(f"canonical_json: object keys must be str, not {type(key).__name__}")
+        out.append("{")
+        for i, key in enumerate(sorted(obj, key=lambda k: k.encode("utf-16-be", "surrogatepass"))):
+            if i:
+                out.append(",")
+            out.append(json.dumps(key, ensure_ascii=False))
+            out.append(":")
+            _canonical_write(obj[key], out)
+        out.append("}")
+    else:
+        raise TypeError(f"canonical_json: unsupported type {type(obj).__name__}")
 
 
 # ---- key management ----------------------------------------------------

@@ -14,17 +14,21 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _support  # noqa: E402,F401  (private suite home; shared liveness bound)
 
 
 class BehavioralIntegrity(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="driftward-behavior-"))
-        os.environ["DRIFTWARD_HOME"] = str(self.home)
+        self._previous_home = _support.use_home(self.home)
         from driftward import behavior
         self.behavior = behavior
 
     def tearDown(self):
-        os.environ.pop("DRIFTWARD_HOME", None)
+        # Restored, never just removed: removing it sends every later test to
+        # the real ~/.driftward, whatever home the invoker exported.
+        _support.restore_home(self._previous_home)
         shutil.rmtree(self.home, ignore_errors=True)
 
     def _summary(self, *, session="s1", hosts=("api.anthropic.com",), deep=(),
